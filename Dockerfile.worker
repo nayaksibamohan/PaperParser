@@ -1,0 +1,31 @@
+FROM python:3.11-slim
+
+# Fix: Correct multi-line formatting for environment variables
+ENV PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    KMP_DUPLICATE_LIB_OK=TRUE
+
+WORKDIR /app
+
+# Fix: Added missing 'd' to --no-install-recommends and added common GL extension libraries
+# Fix: Added missing system packages required by torch, torchvision, and marker-pdf
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    gcc \
+    python3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+COPY worker.py .
+
+# Ingestion is CPU/GPU heavy and stateless between messages, so scale
+# throughput by running more replicas of this container (each with its own
+# SQS long-poll loop) rather than threading inside one process.
+CMD ["python", "-m" ,"worker"]

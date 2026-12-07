@@ -1,0 +1,3 @@
+{"timestamp": 1789667696.755664, "script": "evaluate_tables", "metrics": {"pass_rate": 0.0, "pass_count": 0, "total": 3}, "passed": false}
+{"timestamp": 1789667894.1415062, "script": "evaluate_tables", "metrics": {"pass_rate": 0.0, "pass_count": 0, "total": 3}, "passed": false}
+{"timestamp": 1789667922.681924, "script": "evaluate_tables", "metrics": {"pass_rate": 0.0, "pass_count": 0, "total": 3}, "passed": false}

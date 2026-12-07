@@ -1,0 +1,27 @@
+FROM python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 \
+    KMP_DUPLICATE_LIB_OK=TRUE
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Shares requirements.txt with the worker so the query-time reranker/sparse
+# embedding libraries stay version-aligned with what indexed the data. If
+# image size becomes a concern, split out a requirements-api.txt containing
+# just: openai, qdrant-client, fastembed, sentence-transformers, duckdb,
+# fastapi, uvicorn, tenacity, prometheus-client, python-dotenv (i.e. drop
+# marker-pdf/torchvision/transformers, which the API never imports).
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+COPY api.py .
+
+EXPOSE 8000
+
+CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]

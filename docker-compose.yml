@@ -1,0 +1,180 @@
+version: "3.8"
+
+services:
+# 1. Localstack: dev-only stand-in for S3 and SQS. Point AWS_ENDPOINT_URL at
+#    real AWS (or unset it) to run the same worker/api images in production.
+  localstack:
+    container_name: localstack_storage
+    image: localstack/localstack:4.4.0
+    ports:
+      - "127.0.0.1:4566:4566"
+    environment:
+      - SERVICES=s3,sqs
+      - PERSISTENCE=1
+    volumes:
+      - "./localstack_data:/var/lib/localstack"
+      - "./init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh"
+    networks:
+      - paper_pipeline_net
+    healthcheck:
+      # Healthy only once init-aws.sh (ready.d hook) has created the queue. The plain /health
+      # endpoint turns green before that, letting the worker start too early
+      # and crash with QueueDoesNotExist.
+      test: ["CMD-SHELL", "awslocal sqs get-queue-url --queue-name pdf-processing-queue >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+# 2. Qdrant: vector database for hybrid dense+sparse semantic search.
+#    Single node here for local dev; see README notes in the analysis for
+#    what a clustered/managed deployment needs (auth, replication, backups).
+  qdrant:
+    container_name: qdrant_vector_db
+    image: qdrant/qdrant:latest
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - "./qdrant_storage:/qdrant/storage"
+    networks:
+      - paper_pipeline_net
+    healthcheck:
+      #test: ["CMD", "wget", "--spider", "-q", "http://localhost:6333/readyz"]
+      test: ["CMD-SHELL", "./qdrant --version || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+# 3. Worker: ingestion pipeline (SQS -> parse -> chunk -> embed -> index).
+#    Scale horizontally with `docker-compose up --scale worker=3`; each
+#    replica long-polls the same SQS queue independently.
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    depends_on:
+      localstack:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - QDRANT_URL=http://qdrant:6333
+      - DUCKDB_PATH=/data/tables.duckdb
+      # Model downloads (marker/surya, SPLADE, reranker) persist in the
+      # model_cache volume instead of re-downloading on every recreate.
+      - FASTEMBED_CACHE_PATH=/root/.cache/fastembed
+# host.docker.internal resolves to this Docker host from inside the
+# container - "localhost" here would mean the container itself,
+# which isn't where Postgres is running (see .env.example).
+      - POSTGRES_HOST=host.docker.internal
+    volumes:
+      - "./data:/data"
+      - "model_cache:/root/.cache"
+# AUTO_SYNTHESIZE_EVAL_SET writes to eval/eval_dataset.json
+# relative to the app package's own location - mounted here so growth
+# lands in the real repo checkout on the host instead of the
+# container's ephemeral filesystem (Dockerfile.worker doesn't COPY
+# eval/ into the image).
+      - "./eval:/app/eval"
+    networks:
+      - paper_pipeline_net
+    restart: unless-stopped
+
+# 4. API: query-serving layer (/search, /ask). Stateless - scale
+#    horizontally behind a load balancer for read traffic.
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    depends_on:
+      qdrant:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - AWS_ENDPOINT_URL=http://localstack:4566
+      - QDRANT_URL=http://qdrant:6333
+      - DUCKDB_PATH=/data/tables.duckdb
+      # Model downloads (marker/surya, SPLADE, reranker) persist in the
+      # model_cache volume instead of re-downloading on every recreate.
+      - FASTEMBED_CACHE_PATH=/root/.cache/fastembed
+# host.docker.internal resolves to this Docker host from inside the
+# container - "localhost" here would mean the container itself,
+# which isn't where Postgres is running (see .env.example).
+      - POSTGRES_HOST=host.docker.internal
+# .env's FRONTEND_ORIGIN (CORS) must match the browser-facing origin
+# the "web" service below is published at - they're two halves of
+# the same cross-origin pairing (see web/src/api/client.ts).
+    volumes:
+      - "./data:/data"
+      - "model_cache:/root/.cache"
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - paper_pipeline_net
+    restart: unless-stopped
+
+# 5. Web: the React frontend - a genuinely separate module (own
+#    Dockerfile, own build, own container), talking to the api service
+#    only over HTTP/JSON/SSE across the browser, never a shared import or
+#    a same-origin static mount. See web/'s own Dockerfile/nginx.conf.
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: /api
+    depends_on:
+      - api
+    ports:
+      - "127.0.0.1:5173:80"
+    networks:
+      - paper_pipeline_net
+    restart: unless-stopped
+
+# 6. Eval runner: on-demand re-evaluation (model drift detection, the
+#    other half - see app.openai_client.check_model_drift for the
+#    model-version-pinning half). Reuses the worker image/eval/ bind mount
+#    since it just needs the same app.* imports, running a different
+#    command instead of a separate Dockerfile.
+#
+#    Runs once and exits - it is NOT a long-lived scheduled process (see
+#    eval/run_eval.py's docstring), so it's gated behind the "manual"
+#    profile: `docker-compose up` never starts it on its own. Trigger a
+#    run with either of:
+#      docker-compose --profile manual run --rm eval-runner
+#      POST /admin/eval/run (app.routers.admin, while api is running)
+  eval-runner:
+    profiles: ["manual"]
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    command: ["python", "eval/run_eval.py"]
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      - QDRANT_URL=http://qdrant:6333
+      - DUCKDB_PATH=/data/tables.duckdb
+# host.docker.internal resolves to this Docker host from inside the
+# container - "localhost" here would mean the container itself,
+# which isn't where Postgres is running (see .env.example).
+      - POSTGRES_HOST=host.docker.internal
+    volumes:
+      - "./data:/data"
+      - "./eval:/app/eval"
+    networks:
+      - paper_pipeline_net
+
+volumes:
+  model_cache:
+
+networks:
+  paper_pipeline_net:
+    driver: bridge

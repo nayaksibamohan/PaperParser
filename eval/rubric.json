@@ -1,0 +1,109 @@
+{
+    "$schema_note": "Structured scoring rubric written down as an explicit evaluation guideline. minimum_acceptable values are loaded as the default --min-precision/--min-recall/--min-faithfulness-rate/--min-citation-accuracy CLI thresholds by evaluate_retrieval.py and evaluate_generation.py (see their _load_rubric()); citation_accuracy is computed and gated by evaluate_generation.py by checking whether each returned citation's page_number falls in the query's relevant_pages.",
+    "metrics": {
+        "retrieval_precision": {
+            "scale": "binary",
+            "description": "Per query, the fraction of retrieved chunks whose page_number falls within the query's annotated relevant_pages (see eval_dataset.json). Computed continuously by evaluate_retrieval.py, but judged pass/fail against minimum_acceptable at the aggregate level.",
+            "levels": {
+                "pass": {
+                    "definition": "Average precision across the eval set is >= minimum_acceptable.",
+                    "example": "5 queries retrieve top-5 chunks each; on average 4 of the 5 land on an annotated relevant page -> precision 0.80, which clears a 0.70 minimum."
+                },
+                "fail": {
+                    "definition": "Average precision across the eval set is below minimum_acceptable.",
+                    "example": "Retrieved chunks are frequently from unrelated pages/papers because of a chunking or filter regression -> precision 0.40, below a 0.70 minimum."
+                }
+            },
+            "minimum_acceptable": 0.7,
+            "business_meaning": "Low precision means users are shown context (and citations) from the wrong part of the paper, which erodes trust in citations even when the final answer text happens to be correct."
+        },
+        "retrieval_recall": {
+            "scale": "binary",
+            "description": "Per query, the fraction of a query's annotated relevant_pages that appear anywhere in the retrieved set. Computed continuously by evaluate_retrieval.py, judged pass/fail against minimum_acceptable at the aggregate level.",
+            "levels": {
+                "pass": {
+                    "definition": "Average recall across the eval set is >= minimum_acceptable.",
+                    "example": "A query's relevant_pages is [7, 8]; both pages appear somewhere in the retrieved set -> recall 1.0 for that query."
+                },
+                "fail": {
+                    "definition": "Average recall across the eval set is below minimum_acceptable.",
+                    "example": "A query's relevant_pages is [7, 8], but only page 7 is retrieved -> recall 0.5 for that query, and if this is typical across the set, the aggregate falls below minimum_acceptable."
+                }
+            },
+            "minimum_acceptable": 0.6,
+            "business_meaning": "Low recall means the answer generator never even sees some of the information it needs, so the final answer will be incomplete no matter how good generation is - this is a retrieval-stage ceiling on answer quality."
+        },
+        "generation_faithfulness": {
+            "scale": "classification",
+            "description": "AI-judge classification (app.generation.judge_faithfulness, run by evaluate_generation.py) of whether every factual claim in the generated answer is traceable to the context blocks actually supplied to the generator. Classification, not a continuous 0-1 score, because LLM judges are more reliable at discrete labels than at estimating fine-grained scores.",
+            "levels": {
+                "yes": {
+                    "definition": "Every claim in the answer is directly supported by (or a straightforward paraphrase/aggregation of) the supplied context blocks.",
+                    "example": "Context states 'uReplicator is an open-sourced Kafka cross-cluster replicator'; answer says 'uReplicator replicates data across Kafka clusters for redundancy' -> yes."
+                },
+                "partially": {
+                    "definition": "Some claims are supported by the context, but at least one other claim is unsupported or unverifiable from it.",
+                    "example": "Answer correctly describes uReplicator from the context, but also adds 'it was released in 2018', a date not present anywhere in the supplied context -> partially."
+                },
+                "no": {
+                    "definition": "The answer contains one or more claims not supported by, or contradicting, the supplied context blocks.",
+                    "example": "Context never mentions a query engine, but the answer states 'Pinot uses Trino for SQL support' (paper actually says Presto) -> no."
+                }
+            },
+            "minimum_acceptable": "yes",
+            "business_meaning": "An unfaithful answer is a hallucination dressed up with real-looking citations - the single highest-risk failure mode for a RAG system used to answer questions about research findings, since users may act on invented facts."
+        },
+        "citation_accuracy": {
+            "scale": "binary",
+            "description": "Whether the citations returned alongside an answer (Citation objects in app.generation.answer_question) actually correspond to context blocks the generator says it used (used_blocks from generate_grounded_answer), and whether those cited chunks in turn come from the correct paper/page for the question.",
+            "levels": {
+                "pass": {
+                    "definition": "Every citation returned maps to a block the model explicitly cited, and each cited block's filename/page matches the question's annotated relevant_pages.",
+                    "example": "Answer cites [1] and [2]; the returned citation objects are exactly the sources for blocks 1 and 2, and both are from the query's expected page range -> pass."
+                },
+                "fail": {
+                    "definition": "Citations are missing, point to the wrong blocks, or come from a page/paper unrelated to the question.",
+                    "example": "The model's answer text discusses Kafka, but the returned citation points to a chunk about Pinot from a different page -> fail."
+                }
+            },
+            "minimum_acceptable": 1.0,
+            "business_meaning": "Citations are the user's mechanism for verifying an answer against the source paper; an inaccurate citation defeats that verification and can mislead a user into trusting an unrelated passage as the answer's source."
+        },
+        "text_to_sql_pass_rate": {
+            "scale": "binary",
+            "description": "Fraction of eval/evaluate_tables.py's test cases where the generated SQL executed successfully and its non-empty/empty row count matched the case's expect_non_empty expectation (see app.tables.diagnose_table_query).",
+            "levels": {
+                "pass": {
+                    "definition": "pass_count / len(TEST_CASES) is >= minimum_acceptable.",
+                    "example": "3 test cases against sample.pdf's Table 1 all generate valid, executable SQL returning the expected non-empty result -> pass rate 1.0."
+                },
+                "fail": {
+                    "definition": "pass_count / len(TEST_CASES) is below minimum_acceptable.",
+                    "example": "A schema-extraction or prompt regression causes generated SQL to reference a nonexistent column, failing execution on 2 of 3 cases -> pass rate 0.33, below a 0.7 minimum."
+                }
+            },
+            "minimum_acceptable": 0.7,
+            "business_meaning": "A failing text-to-SQL path means questions about exact/aggregate numeric values in a paper's tables silently return no answer (or an execution error) even though the data was successfully extracted and stored - the RAG-over-tabular-data path is only as useful as this pass rate."
+        },
+        "comparative_win_rate": {
+            "scale": "comparative",
+            "description": "Head-to-head win rate of candidate A vs. candidate B (e.g. two reranker models, or a stock vs. finetuned checkpoint) over the same eval queries (see eval/evaluate_comparative.py), judged pairwise with an order-swap check (position-bias mitigation) rather than scored independently against a fixed threshold like the metrics above.",
+            "levels": {
+                "a_wins": {
+                    "definition": "The judge picks candidate A as better, consistently across both order-swapped calls.",
+                    "example": "Candidate A's answer correctly cites the paper's actual query engine (Presto); candidate B's answer hallucinates a different one -> A wins."
+                },
+                "b_wins": {
+                    "definition": "The judge picks candidate B as better, consistently across both order-swapped calls.",
+                    "example": "Candidate B's reranker surfaces the chunk that actually answers the question; candidate A's reranker misses it and produces a vaguer answer -> B wins."
+                },
+                "tie": {
+                    "definition": "The judge rates both answers as equivalent, OR the two order-swapped calls disagree on the winner (treated as inconclusive rather than trusting either order alone).",
+                    "example": "Both candidates produce essentially the same correct answer from the same underlying chunk -> tie."
+                }
+            },
+            "minimum_acceptable": null,
+            "business_meaning": "Unlike the metrics above, there is no universal pass/fail threshold here - this answers 'which of these two specific configurations is better', not 'is quality acceptable in absolute terms'. Run this before adopting a new reranker model or a finetuned checkpoint (eval/finetune_reranker.py) in production, rather than trusting a component swap based on intuition alone; it is not intended as a CI gate the way the other metrics are."
+        }
+    }
+}

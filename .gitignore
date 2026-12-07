@@ -1,0 +1,31 @@
+# Secrets (commit env.example instead)
+.env
+
+# Local service data (LocalStack, Qdrant, Postgres/DuckDB files)
+localstack_data/
+qdrant_storage/
+data/
+
+# Python virtualenv and caches
+paperparserEnv/
+__pycache__/
+.pytest_cache/
+
+# OS / archives
+.DS_Store
+*.zip
+
+# Editor settings
+.vscode/
+.idea/
+
+# Tool caches and reports (ruff/mypy/coverage come in with CI)
+*.pyc
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.log
+
+# macOS clipping files
+*.textClipping
