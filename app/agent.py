@@ -23,9 +23,11 @@ import json
 import time
 
 from app.config import settings
+from app.cost_budget import budget_exhausted_now
 from app.cost_tracking import record_cost
 from app.generation import FAITHFULNESS_CHECK_FAILED_MESSAGE, judge_faithfulness
 from app.knowledge_graph import query_graph
+from app import telemetry
 from app.logging_config import get_logger
 from app.metrics import FAITHFULNESS_JUDGMENTS, MODEL_FALLBACK_USED, OPENAI_CALL_ERRORS, OPENAI_CALL_LATENCY
 from app.openai_client import (
@@ -156,9 +158,21 @@ def _wrap_untrusted(content: str) -> str:
 
 SYSTEM_PROMPT = agent_system_prompt()
 
-def _search_papers(query: str, filenames: list[str] | None) -> tuple[list[dict], list[Citation]]:
+@telemetry.traced("agent.tool.search_papers")
+def _search_papers(
+    query: str,
+    filenames: list[str] | None,
+    document_group_id: str | None = None,
+    narrowed: bool = False,
+) -> tuple[list[dict], list[Citation]]:
     client = get_qdrant_client()
-    chunks = hybrid_search(client, settings.qdrant_collection, query, filenames=filenames)
+    scope_kwargs = {}
+    if document_group_id:
+        # Scope retrieval by the caller's Document Group. This also means a
+        # `filenames` list the MODEL chose can only ever narrow within that
+        # group - it can't reach files outside it.
+        scope_kwargs = {"document_group_id": document_group_id, "narrowed": narrowed}
+    chunks = hybrid_search(client, settings.qdrant_collection, query, filenames=filenames, **scope_kwargs)
     reranked = rerank(query, chunks)
 
     # Expanded to each chunk's parent_text, not just its own ~250-token
@@ -183,6 +197,7 @@ def _search_papers(query: str, filenames: list[str] | None) -> tuple[list[dict],
         compact.append({"text": text, "filename": best.filename, "page_number": best.page_number, "score": best.score})
     return compact, citations
 
+@telemetry.traced("agent.tool.query_tables")
 def _query_tables(question: str, filenames: list[str] | None) -> dict | None:
     table_answer = answer_from_tables(question, filenames=filenames)
     if table_answer is None:
@@ -193,6 +208,7 @@ def _query_tables(question: str, filenames: list[str] | None) -> dict | None:
         "rows": [list(row) for row in table_answer.rows[:50]],
     }
 
+@telemetry.traced("agent.tool.query_graph")
 def _query_graph(question: str, filenames: list[str] | None) -> dict | None:
     graph_answer = query_graph(question, filenames=filenames)
     if graph_answer is None:
@@ -206,6 +222,7 @@ def _query_graph(question: str, filenames: list[str] | None) -> dict | None:
         ],
     }
 
+@telemetry.traced("agent.plan_step")
 def _call_model(client, messages: list[dict]):
     """Tries settings.openai_chat_model, then each of
     settings.openai_chat_model_fallbacks in order, on the same
@@ -288,6 +305,8 @@ def agentic_ask(
     history: list[dict] | None = None,
     filenames: list[str] | None = None,
     max_iterations: int = 4,
+    document_group_id: str | None = None,
+    filenames_narrowed: bool = False,
 ) -> dict:
     client = get_openai_client()
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -303,6 +322,20 @@ def agentic_ask(
     tool_errors: list[str] = []
 
     for iteration in range(1, max_iterations + 1):
+        # One question can fan out into several model calls; re-check the budget
+        # between steps so it cannot overshoot the limit by a whole run.
+        if iteration > 1:
+            exceeded = budget_exhausted_now()
+            if exceeded is not None:
+                logger.warning("agentic_ask_stopped_budget", extra={"scope": exceeded.scope, "iteration": iteration})
+                return {
+                    "answer": exceeded.message,
+                    "citations": list(citations_by_chunk_id.values()),
+                    "iterations": iteration - 1,
+                    "tool_calls_made": tool_calls_made,
+                    "faithfulness": None,
+                    "tool_errors": tool_errors,
+                }
         response = _call_model(client, messages)
         message = response.choices[0].message
         tool_calls = getattr(message, "tool_calls", None)
@@ -371,7 +404,12 @@ def agentic_ask(
 
             if name == "search_papers":
                 try:
-                    compact, new_citations = _search_papers(args.get("query", ""), requested_filenames)
+                    compact, new_citations = _search_papers(
+                        args.get("query", ""),
+                        requested_filenames,
+                        document_group_id=document_group_id,
+                        narrowed=bool(args.get("filenames")) or filenames_narrowed,
+                    )
                     for citation in new_citations:
                         citations_by_chunk_id[citation.chunk_id] = citation
                     context_blocks_for_judge.extend(item["text"] for item in compact)

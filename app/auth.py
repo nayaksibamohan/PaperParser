@@ -13,6 +13,8 @@ multi-tenancy is added later, the cache key MUST incorporate the user/
 tenant identity, or one user's cached answer could be served to another").
 """
 import secrets
+import threading
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -20,6 +22,7 @@ import bcrypt
 import jwt
 from fastapi import Depends, Header, HTTPException, Query
 
+from app import token_revocation
 from app.config import settings
 from app.logging_config import get_logger
 from app.rate_limit import check_rate_limit, key_id_for
@@ -33,15 +36,60 @@ JWT_ALGORITHM = "HS256"
 # limit (72 bytes is well beyond any password a human types).
 _BCRYPT_MAX_PASSWORD_BYTES = 72
 
-# Falls back to a random per-process secret when JWT_SECRET_KEY isn't
-# configured, rather than signing with an empty/predictable key - tokens
-# just won't survive a restart or be valid across multiple replicas until a
-# real secret is set (see .env.example).
-if settings.jwt_secret_key:
-    _JWT_SECRET_KEY = settings.jwt_secret_key
-else:
-    _JWT_SECRET_KEY = secrets.token_hex(32)
-    logger.warning("jwt_secret_key_not_configured_using_ephemeral_key")
+# The signing key is resolved when a token is signed or verified, never at
+# import time. Import-time resolution used to fall back to a random per-process
+# key, so any process that imported this module without a secret (worker, eval
+# runner, scripts) could silently sign tokens nobody else can verify. Now:
+#   - JWT_SECRET_KEY set            -> that key.
+#   - not set, ALLOW_EPHEMERAL_JWT_SECRET=true (single local dev process)
+#                                   -> one random key, generated on first use.
+#   - not set, flag off             -> RuntimeError at the point of use.
+# The API additionally calls validate_auth_config() at startup so a bad config
+# kills the process before it serves anything, instead of failing per request.
+_ephemeral_key: str | None = None
+_ephemeral_key_lock = threading.Lock()
+
+_MISSING_SECRET_MESSAGE = (
+    "JWT_SECRET_KEY is not set. Every API replica must sign and verify tokens with the SAME secret, "
+    "so a random per-process key is refused. Generate one with: "
+    "python -c \"import secrets; print(secrets.token_hex(32))\" and put it in .env as JWT_SECRET_KEY=... "
+    "(for a single local dev process only, ALLOW_EPHEMERAL_JWT_SECRET=true bypasses this check)."
+)
+
+
+def _signing_key() -> str:
+    global _ephemeral_key
+    if settings.jwt_secret_key:
+        return settings.jwt_secret_key
+    if settings.allow_ephemeral_jwt_secret:
+        with _ephemeral_key_lock:
+            if _ephemeral_key is None:
+                _ephemeral_key = secrets.token_hex(32)
+            return _ephemeral_key
+    raise RuntimeError(_MISSING_SECRET_MESSAGE)
+
+
+# HS256 is an HMAC-SHA256: a key shorter than the 32-byte hash output is
+# weaker than the algorithm advertises (RFC 7518 section 3.2).
+MIN_JWT_SECRET_LENGTH = 32
+
+
+def validate_auth_config() -> None:
+    """Startup gate (called from api.py's startup hook). Raises RuntimeError -
+    crashing the process before it serves a request - when the JWT secret is
+    missing or weak, rather than letting each replica quietly sign with its own
+    random key and hand users intermittent 401s."""
+    if settings.jwt_secret_key:
+        if len(settings.jwt_secret_key) < MIN_JWT_SECRET_LENGTH:
+            raise RuntimeError(
+                f"JWT_SECRET_KEY is too short ({len(settings.jwt_secret_key)} chars); "
+                f"use at least {MIN_JWT_SECRET_LENGTH}. Generate one with: python -c \"import secrets; print(secrets.token_hex(32))\""
+            )
+        return
+    if settings.allow_ephemeral_jwt_secret:
+        logger.warning("jwt_secret_key_not_configured_using_ephemeral_key")
+        return
+    raise RuntimeError(_MISSING_SECRET_MESSAGE)
 
 
 @dataclass(frozen=True)
@@ -49,6 +97,9 @@ class Principal:
     id: str
     email: str
     role: str  # "user" | "admin" | "service"
+    # The login session (refresh-token family) this access token belongs to;
+    # None for API-key and anonymous callers. Logout revokes by this id.
+    session_id: str | None = None
 
 
 ANONYMOUS_PRINCIPAL = Principal(id="anonymous", email="", role="user")
@@ -64,18 +115,59 @@ def verify_password(password: str, password_hash: str) -> bool:
     return bcrypt.checkpw(truncated, password_hash.encode("utf-8"))
 
 
-def create_access_token(user) -> str:
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=settings.jwt_access_token_expire_minutes)
-    payload = {"sub": user.id, "email": user.email, "role": user.role, "exp": expires_at}
-    return jwt.encode(payload, _JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+def create_access_token(user, session_id: str | None = None) -> str:
+    """A short-lived JWT. Besides the identity claims it carries:
+    - jti:  a unique id for this token (audit/debugging),
+    - sid:  the login session it belongs to (what logout revokes),
+    - iatm: issue time in milliseconds - the precision the "log out everywhere"
+            cutoff needs (the standard `iat` is whole seconds, which would make a
+            login in the same second as a revocation look revoked)."""
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=settings.jwt_access_token_expire_minutes)
+    payload = {
+        "sub": user.id,
+        "email": user.email,
+        "role": user.role,
+        "exp": expires_at,
+        "iat": now,
+        "iatm": int(now.timestamp() * 1000),
+        "jti": uuid.uuid4().hex,
+    }
+    if session_id:
+        payload["sid"] = session_id
+    return jwt.encode(payload, _signing_key(), algorithm=JWT_ALGORITHM)
 
 
 def _decode_token(token: str) -> Principal | None:
     try:
-        payload = jwt.decode(token, _JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(token, _signing_key(), algorithms=[JWT_ALGORITHM])
     except jwt.PyJWTError:
         return None
-    return Principal(id=payload["sub"], email=payload.get("email", ""), role=payload.get("role", "user"))
+    session_id = payload.get("sid")
+    if token_revocation.is_revoked(session_id, payload["sub"], int(payload.get("iatm", 0))):
+        return None
+    return Principal(
+        id=payload["sub"], email=payload.get("email", ""), role=payload.get("role", "user"), session_id=session_id
+    )
+
+
+def peek_session_id(authorization: str | None) -> str | None:
+    """The `sid` of a Bearer token whose SIGNATURE is valid, ignoring expiry.
+    Used by logout, which must work with an already-expired access token (the
+    commonest reason to sign out of a stale tab). A forged token cannot name a
+    session because the signature is still verified."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    try:
+        payload = jwt.decode(
+            authorization[len("bearer "):].strip(),
+            _signing_key(),
+            algorithms=[JWT_ALGORITHM],
+            options={"verify_exp": False},
+        )
+    except jwt.PyJWTError:
+        return None
+    return payload.get("sid")
 
 
 def get_current_principal(

@@ -98,12 +98,24 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     role: str
+    # Seconds until the access token expires; the refresh token travels only as
+    # an HttpOnly cookie and is never part of the JSON body.
+    expires_in: int | None = None
 
 
 class MeResponse(BaseModel):
     id: str
     email: str
     role: str
+
+
+class UsageResponse(BaseModel):
+    """A caller's LLM spend against their budget (USD; a limit of 0 = unlimited)."""
+
+    spent_today_usd: float
+    spent_this_month_usd: float
+    daily_limit_usd: float
+    monthly_limit_usd: float
 
 
 class DocumentResponse(BaseModel):

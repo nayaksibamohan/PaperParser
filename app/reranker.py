@@ -28,7 +28,9 @@ from functools import lru_cache
 from prometheus_client import Histogram
 from sentence_transformers import CrossEncoder
 
+from app.concurrency import cpu_bulkhead
 from app.config import settings
+from app import telemetry
 from app.logging_config import get_logger
 from app.retrieval import RetrievedChunk
 
@@ -53,9 +55,16 @@ def _maybe_quantize(model: CrossEncoder) -> CrossEncoder:
             # Dynamic quantization (torch.quantization.quantize_dynamic) only
             # supports CPU execution; skip it if the model landed on a GPU.
             return model
-        model.model = torch.quantization.quantize_dynamic(
-            model.model, {torch.nn.Linear}, dtype=torch.qint8
-        )
+        # Quantize the Linear layers in place instead of assigning a new
+        # module to model.model. In sentence-transformers 5.x CrossEncoder is
+        # itself an nn.Module pipeline and `model.model = ...` replaces the
+        # wrapper module its forward() calls, so the raw HF model receives the
+        # tokenizer's BatchEncoding as input_ids and predict() crashes with
+        # "TypeError: list indices must be integers or slices, not tuple".
+        # In-place quantization leaves that structure intact; it also works on
+        # 3.x, where CrossEncoder is a plain class holding the HF model.
+        target = model if isinstance(model, torch.nn.Module) else model.model
+        torch.quantization.quantize_dynamic(target, {torch.nn.Linear}, dtype=torch.qint8, inplace=True)
         logger.info("reranker_model_quantized", extra={"model": settings.rerank_model})
     except Exception:
         # Quantization is a best-effort speed optimization; if the installed
@@ -117,6 +126,7 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
+@telemetry.traced("rerank")
 def rerank_with_model(
     model: CrossEncoder, query: str, candidates: list[RetrievedChunk], top_k: int | None = None
 ) -> list[RetrievedChunk]:
@@ -127,10 +137,15 @@ def rerank_with_model(
     if not candidates:
         return []
     top_k = top_k or settings.rerank_top_k
+    telemetry.set_attributes(**{"rerank.candidates": len(candidates), "rerank.top_k": top_k})
     pairs = [(query, candidate.text) for candidate in candidates]
-    start = time.monotonic()
-    raw_scores = model.predict(pairs)
-    RERANK_LATENCY.observe(time.monotonic() - start)
+    # CPU-bound: only as many of these at once as there are cores (see
+    # app.concurrency). The latency histogram times the inference itself, not
+    # the wait for a slot - that has its own metric.
+    with cpu_bulkhead("rerank"):
+        start = time.monotonic()
+        raw_scores = model.predict(pairs)
+        RERANK_LATENCY.observe(time.monotonic() - start)
 
     scored_candidates = sorted(zip(candidates, raw_scores), key=lambda pair: pair[1], reverse=True)
     reranked = []

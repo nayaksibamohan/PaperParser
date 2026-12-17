@@ -32,6 +32,7 @@ eval/evaluate_comparative.py - as opposed to judge_faithfulness's pointwise
 import json
 
 from app.config import settings
+from app import telemetry
 from app.logging_config import get_logger
 from app.metrics import FAITHFULNESS_JUDGMENTS
 from app.openai_client import chat_completion_with_fallback, generate_grounded_answer
@@ -72,6 +73,7 @@ def filter_relevant_chunks(chunks: list[RetrievedChunk], relevance_threshold: fl
     return relevant
 
 
+@telemetry.traced("generation.answer")
 def answer_question(
     question: str,
     chunks: list[RetrievedChunk],
@@ -79,6 +81,9 @@ def answer_question(
     relevance_threshold: float | None = None,
 ):
     relevant_chunks = filter_relevant_chunks(chunks, relevance_threshold)
+    telemetry.set_attributes(
+        **{"generation.chunks_retrieved": len(chunks), "generation.chunks_relevant": len(relevant_chunks)}
+    )
 
     context_blocks: list[str] = []
     block_sources: list[Citation] = []
@@ -131,6 +136,7 @@ def answer_question(
     faithfulness = None
     if settings.enable_faithfulness_judge:
         faithfulness = _judge_and_maybe_withhold(question, answer, context_blocks)
+        telemetry.set_attributes(**{"generation.faithfulness": faithfulness})
         if faithfulness == "no":
             answer = FAITHFULNESS_CHECK_FAILED_MESSAGE
 

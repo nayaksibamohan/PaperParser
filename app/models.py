@@ -1,7 +1,9 @@
 """SQLAlchemy ORM models backing app/db.py's PostgreSQL-backed persistence
 layer - the first real database this project has had (everything before
 this lived in Qdrant, DuckDB, JSON-lines files, or process-local in-memory
-caches).
+caches). The DuckDB-backed stores (extracted paper tables, the knowledge
+graph, and duplicate-detection signatures) now live here too - see the
+"Paper-derived stores" section at the end of this file.
 
 Phase 1 of the UI-module build defined User; Phase 2 added Document/
 DocumentEvent; Phase 3 adds QuerySession/QueryMessage/CallCost. Phase 4
@@ -34,7 +36,8 @@ rather than the schema.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, SmallInteger, String, Text, text
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # UUIDs (_uuid_str) are always exactly 36 characters; every id/FK column
@@ -68,6 +71,32 @@ class User(Base):
     # (scripts/create_admin.py) and any account that predates this column
     # have no such actor.
     created_by: Mapped[str | None] = mapped_column(String(_ID_LEN), ForeignKey("users.id"), nullable=True)
+
+
+class RefreshToken(Base):
+    """One row per refresh token ever issued. The token itself is a random
+    256-bit string handed to the browser once (an HttpOnly cookie); only its
+    SHA-256 is stored here, so a database leak yields nothing replayable.
+
+    Rows form a *family* (family_id == the session id carried in the access
+    token's `sid` claim): logging in starts a family, every refresh marks the
+    presented row `used_at` and inserts its successor in the same family. A
+    used row presented again means someone replayed a stolen token, and the
+    whole family is revoked - see app.refresh_tokens.rotate."""
+
+    __tablename__ = "refresh_tokens"
+
+    id: Mapped[str] = mapped_column(String(_ID_LEN), primary_key=True, default=_uuid_str)
+    user_id: Mapped[str] = mapped_column(String(_ID_LEN), ForeignKey("users.id"), nullable=False, index=True)
+    family_id: Mapped[str] = mapped_column(String(_ID_LEN), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    # This token's own sliding expiry, and the family's absolute one.
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    family_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_reason: Mapped[str | None] = mapped_column(String(40), nullable=True)
 
 
 class UserGroup(Base):
@@ -231,6 +260,10 @@ class Document(Base):
     # # document.id (not object_key) of the newer version; status becomes
     # STATUS_SUPERSEDED at the same time. Never set back to None.
     superseded_by_document_id: Mapped[str | None] = mapped_column(String(_ID_LEN), ForeignKey("documents.id"), nullable=True)
+    # Size of the uploaded PDF - what the per-user storage quota adds up
+    # (app.upload_validation.check_upload_quota). NULL for rows that predate
+    # the quota or arrived by dropping a file straight into S3.
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
@@ -313,13 +346,217 @@ class CallCost(Base):
     to roll it up under."""
 
     __tablename__ = "call_costs"
+    __table_args__ = (Index("idx_call_costs_user_created", "user_id", "created_at"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     trace_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     session_id: Mapped[str | None] = mapped_column(String(_ID_LEN), ForeignKey("query_sessions.id"), nullable=True, index=True)
+    # Whose spend this is (app.cost_budget sums it per user per day/month).
+    # NULL for calls made outside any user's request (evals, scripts). No FK:
+    # service/anonymous principals have no users row, same as documents.owner_user_id.
+    user_id: Mapped[str | None] = mapped_column(String(_ID_LEN), nullable=True)
     call_type: Mapped[str] = mapped_column(String(50), nullable=False)
     model: Mapped[str] = mapped_column(String(100), nullable=False)
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+# ---------------------------------------------------------------------------
+# Paper-derived stores (previously a shared DuckDB file).
+#
+# Moved into Postgres so any number of worker and API replicas can read and
+# write them concurrently - DuckDB allows only one writing process per file,
+# which capped ingestion at a single worker on a single host.
+#
+# All of these are keyed by `filename` (the S3 object_key, the same join key
+# app.doc_status and Qdrant payloads use) rather than a FK to documents:
+# a document row is soft-deleted/superseded rather than removed, and the
+# worker explicitly deletes these rows on reprocess/delete/supersede.
+# ---------------------------------------------------------------------------
+
+_OBJECT_KEY_LEN = 1024
+
+
+class ExtractedTableRecord(Base):
+    """One row per markdown table extracted from a paper (app.tables).
+
+    Tables have a different shape in every paper, so instead of issuing a
+    CREATE TABLE per extracted table (unbounded DDL, catalog bloat, schema
+    the migration tooling can't own), the schema is fixed: `columns`
+    describes the table's shape, and extracted_table_rows holds its rows as
+    JSONB. At query time app.tables rebuilds each table the LLM's SQL
+    references as a typed CTE, so the model still writes plain SQL against
+    `table_<id>(col_0 text, col_1 double precision, ...)`.
+    """
+
+    __tablename__ = "extracted_tables"
+
+    # "table_<12 hex>" - the identifier the LLM sees and writes SQL against.
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    filename: Mapped[str] = mapped_column(String(_OBJECT_KEY_LEN), nullable=False, index=True)
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    caption: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # [{"name": "col_0", "label": "Model", "type": "text"|"double precision"}, ...]
+    columns: Mapped[list] = mapped_column(JSONB, nullable=False)
+    quality_flag: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class ExtractedTableRowRecord(Base):
+    __tablename__ = "extracted_table_rows"
+
+    table_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("extracted_tables.id", ondelete="CASCADE"), primary_key=True
+    )
+    row_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # {"col_0": "BERT", "col_1": 88.5} - values already typed per `columns`
+    # (numbers as JSON numbers, empty cells as null).
+    data: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class KnowledgeGraphEdge(Base):
+    """paper --relation--> entity edges (app.knowledge_graph). The paper is
+    the implicit subject of every edge.
+
+    target_entity also has a pg_trgm GIN index (ix_kg_edges_target_entity_trgm)
+    that is created only by scripts/postgres_paper_stores.sql, not declared
+    here, since create_all would fail where pg_trgm isn't installed."""
+
+    __tablename__ = "kg_edges"
+
+    id: Mapped[str] = mapped_column(String(_ID_LEN), primary_key=True, default=_uuid_str)
+    filename: Mapped[str] = mapped_column(String(_OBJECT_KEY_LEN), nullable=False, index=True)
+    paper_title: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    relation: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    target_entity: Mapped[str] = mapped_column(Text, nullable=False)
+    target_entity_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class DedupSignature(Base):
+    """Exact-hash + MinHash signature per ingested paper (app.dedup)."""
+
+    __tablename__ = "dedup_signatures"
+
+    filename: Mapped[str] = mapped_column(String(_OBJECT_KEY_LEN), primary_key=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    # MinHash.hashvalues (num_perm unsigned 32-bit values, stored as bigint).
+    minhash: Mapped[list[int]] = mapped_column(ARRAY(BigInteger), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class DedupLshBand(Base):
+    """Locality-sensitive-hashing index over DedupSignature.minhash: one row
+    per (paper, band). Two papers become near-duplicate candidates when any
+    band hash matches, so a lookup is an indexed equality probe instead of
+    comparing the new paper against every paper ever ingested."""
+
+    __tablename__ = "dedup_lsh_bands"
+    __table_args__ = (Index("ix_dedup_lsh_bands_band", "band_index", "band_hash"),)
+
+    filename: Mapped[str] = mapped_column(
+        String(_OBJECT_KEY_LEN), ForeignKey("dedup_signatures.filename", ondelete="CASCADE"), primary_key=True
+    )
+    band_index: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    band_hash: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Vector index versions (app.index_registry / app.reindex).
+#
+# One row per physical Qdrant collection the application has ever served or
+# been building. The application never queries a hard-coded collection: it
+# resolves settings.qdrant_collection (an alias) to the physical collection
+# Qdrant currently points it at, then reads THAT collection's row here to
+# learn which embedding/sparse models its vectors were built with - so the
+# collection and the models used to embed queries can never disagree.
+# ---------------------------------------------------------------------------
+
+
+class IndexVersion(Base):
+    """status lifecycle: building -> ready -> live -> standby -> retired
+    (failed is a dead end). Every status except retired/failed still
+    receives writes (dual-write), so a standby index stays a valid rollback
+    target and a building/ready one is current by the time it goes live.
+
+    Qdrant is the source of truth for WHICH collection is live (its alias);
+    `status` here is the human/ops-facing record of it and is repaired from
+    the alias by app.index_registry.heal_registry if the two ever disagree
+    (e.g. a crash between the alias switch and this table's update)."""
+
+    __tablename__ = "index_versions"
+    __table_args__ = (
+        Index(
+            "uq_index_versions_one_live_per_alias",
+            "alias_name",
+            unique=True,
+            postgresql_where=text("status = 'live'"),
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(_ID_LEN), primary_key=True, default=_uuid_str)
+    alias_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    # Physical Qdrant collection, e.g. "research_papers__v2". Immutable: its
+    # models never change, a new model means a new row.
+    collection_name: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="building")
+    embedding_model: Mapped[str] = mapped_column(String(100), nullable=False)
+    embedding_dim: Mapped[int] = mapped_column(Integer, nullable=False)
+    sparse_model: Mapped[str] = mapped_column(String(200), nullable=False)
+    # 1 = legacy layout (filter by filename list); 2 = every point carries a
+    # document_group_id payload field with a tenant index, so a query can
+    # filter by group instead of by a list of filenames.
+    payload_schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    source_collection: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    point_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    eval_passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    eval_summary: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    built_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    went_live_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class CleanupOutbox(Base):
+    """Cross-store cleanup owed after a Document is deleted or superseded
+    (app.outbox). One row per step (purge vectors, delete the S3 object,
+    purge tables / graph edges / dedup signature), inserted in the SAME
+    transaction as the status change so the decision and the promise to clean
+    up commit together; a background runner applies the steps with retries.
+
+    status: pending -> done, or -> dead after outbox_max_attempts (kept for a
+    human; `python -m app.outbox retry-dead` revives them).
+    At most one *pending* row per (action, object_key) - enqueueing twice is
+    harmless. Keyed by object_key, not a FK: the Document row is usually
+    already gone when the cleanup runs.
+    """
+
+    __tablename__ = "cleanup_outbox"
+    __table_args__ = (
+        Index("ix_cleanup_outbox_due", "status", "available_at"),
+        Index(
+            "uq_cleanup_outbox_one_pending_per_step",
+            "action",
+            "object_key",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    action: Mapped[str] = mapped_column(String(50), nullable=False)
+    object_key: Mapped[str] = mapped_column(String(_OBJECT_KEY_LEN), nullable=False, index=True)
+    # Why it was enqueued: "deleted" | "superseded" | "reconcile"
+    reason: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    # Not before this time (retry backoff).
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    # A claimed entry is invisible to other runners until this time.
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -22,7 +22,7 @@ to the table's exact column names as extracted by marker-pdf. Adjust
 Usage:
     python eval/evaluate_tables.py [--filenames sample.pdf]
 
-Requires a populated DuckDB store (i.e. sample.pdf already ingested) to
+Requires a populated Postgres table store (i.e. sample.pdf already ingested) to
 actually run - `--help` works without it.
 """
 

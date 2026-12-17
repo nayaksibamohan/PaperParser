@@ -1,7 +1,7 @@
 """Document Group CRUD, User-Group grants, and the query/upload
 access-control chain from ACCESS_CONTROL_DESIGN.md sec.4-5. This is the
 module every retrieval-serving endpoint in api.py runs through before it
-touches the cache or Qdrant/DuckDB - see resolve_query_scope, which is the
+touches the cache, Qdrant, or the Postgres table/graph stores - see resolve_query_scope, which is the
 single choke point for "is this caller even allowed to see these
 documents".
 
@@ -189,6 +189,12 @@ def update_document_group_fields(
         if group is None:
             raise ValueError("Document group not found")
         if name is not None and name != group.name:
+            if group.name == DEFAULT_DOCUMENT_GROUP_NAME and group.owner_id is None:
+                # The system fallback group is looked up by this exact
+                # name (startup, worker, direct-S3-drop ingestion);
+                # renaming it would make the next lookup create a
+                # second "Default" group.
+                raise ValueError("The system Default document group cannot be renamed")
             if session.query(DocumentGroup).filter(DocumentGroup.name == name, DocumentGroup.id != group_id).first():
                 raise ValueError("A document group with this name already exists")
             group.name = name
@@ -432,6 +438,11 @@ class QueryScope:
     object_keys: list[str]
     content_version: int
     document_group_id: str
+    # True when the caller asked for specific files (object_keys is then a
+    # subset of the group); False when object_keys is the group's full
+    # membership. Retrieval filters Qdrant by document_group_id and only adds
+    # the filename list when this is True (app.retrieval.build_query_filter).
+    narrowed: bool = False
 
 
 def resolve_query_scope(
@@ -462,4 +473,5 @@ def resolve_query_scope(
         object_keys=effective,
         content_version=document_group.content_version,
         document_group_id=document_group.id,
+        narrowed=bool(requested_filenames),
     )

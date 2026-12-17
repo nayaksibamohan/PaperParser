@@ -5,18 +5,75 @@
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
 
-const TOKEN_STORAGE_KEY = 'paperparser_token'
+// The access token lives in memory ONLY - never localStorage/sessionStorage, which
+// any script injected into the page (XSS) could read and exfiltrate. A reload
+// therefore starts without one; it is recovered from the HttpOnly refresh
+// cookie (refreshSession below), which page JavaScript cannot read at all.
+let accessToken: string | null = null
+let accessTokenExpiresAt = 0
+
+// Renew this long before expiry when opening a long-lived connection (SSE), which
+// can't be retried transparently the way a normal request can.
+const EXPIRY_SKEW_MS = 60_000
 
 export function getToken(): string | null {
-    return localStorage.getItem(TOKEN_STORAGE_KEY)
+    return accessToken
 }
 
-export function setToken(token: string): void {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token)
+export function setToken(token: string, expiresInSeconds?: number): void {
+    accessToken = token
+    accessTokenExpiresAt = expiresInSeconds ? Date.now() + expiresInSeconds * 1000 : 0
 }
 
 export function clearToken(): void {
-    localStorage.removeItem(TOKEN_STORAGE_KEY)
+    accessToken = null
+    accessTokenExpiresAt = 0
+}
+
+let refreshInFlight: Promise<boolean> | null = null
+
+/** Trades the refresh cookie for a new access token (the server also rotates the
+ * cookie). Single-flight: concurrent callers share one request, because the
+ * refresh token is single-use and a second simultaneous attempt would look like
+ * a replay. Resolves false when there is no valid session to resume. */
+export function refreshSession(): Promise<boolean> {
+    if (!refreshInFlight) {
+        refreshInFlight = doRefresh().finally(() => {
+            refreshInFlight = null
+        })
+    }
+    return refreshInFlight
+}
+
+async function doRefresh(): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const response = await fetch(`${API_BASE_URL}/auth/refresh`, {
+                method: 'POST',
+                credentials: 'include', // sends the cookie (and lets the rotated one be stored) cross-origin in dev
+            })
+            if (response.ok) {
+                const body = (await response.json()) as { access_token: string; expires_in?: number }
+                setToken(body.access_token, body.expires_in)
+                return true
+            }
+            if (response.status !== 401) break
+        } catch {
+            break // network error: not a verdict on the session
+        }
+        // 401 can be a benign race with another tab that rotated the cookie a
+        // moment ago; its new cookie arrives shortly, so try once more.
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 400))
+    }
+    clearToken()
+    return false
+}
+
+/** Makes sure a usable access token exists, refreshing if it is missing or about
+ * to expire. For callers that cannot retry on a 401 (EventSource). */
+export async function ensureFreshToken(): Promise<boolean> {
+    if (accessToken && (accessTokenExpiresAt === 0 || accessTokenExpiresAt - Date.now() > EXPIRY_SKEW_MS)) return true
+    return refreshSession()
 }
 
 export class ApiError extends Error {
@@ -59,24 +116,41 @@ async function handleResponse<T>(response: Response): Promise<T> {
     return (await response.json()) as T
 }
 
-function authHeaders(): HeadersInit {
+function withAuth(init: RequestInit = {}): RequestInit {
+    const headers = new Headers(init.headers)
     const token = getToken()
-    return token ? { Authorization: `Bearer ${token}` } : {}
+    if (token) headers.set('Authorization', `Bearer ${token}`)
+    return { ...init, headers }
+}
+
+/** fetch + bearer token + one transparent retry: a 401 on an ordinary request
+ * usually just means the 15-minute access token expired, so renew it from the
+ * refresh cookie and replay the request once. Auth endpoints are never retried
+ * (a 401 from /auth/login is a wrong password, not an expired session). */
+async function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+    const isAuthPath = path.startsWith('/auth/')
+    const options: RequestInit = isAuthPath ? { ...init, credentials: 'include' } : init
+    const url = `${API_BASE_URL}${path}`
+    let response = await fetch(url, withAuth(options))
+    if (response.status === 401 && !isAuthPath && (await refreshSession())) {
+        response = await fetch(url, withAuth(options))
+    }
+    return response
 }
 
 export async function apiGet<T>(path: string): Promise<T> {
-    const response = await fetch(`${API_BASE_URL}${path}`, { headers: { ...authHeaders() } })
+    const response = await authedFetch(path)
     return handleResponse<T>(response)
 }
 
 export async function apiSend<T>(
-    method: 'POST' | 'PATCH' | 'DELETE',
+    method: 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,
     body?: unknown,
 ): Promise<T> {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
+    const response = await authedFetch(path, {
         method,
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
     })
     return handleResponse<T>(response)
@@ -91,19 +165,19 @@ export async function apiUpload<T>(path: string, file: File, fields?: Record<str
             formData.append(key, value)
         }
     }
-    const response = await fetch(`${API_BASE_URL}${path}`, {
-        method: 'POST',
-        headers: { ...authHeaders() }, // no Content-Type - the browser sets the multipart boundary itself
-        body: formData,
-    })
+    // No Content-Type header - the browser sets the multipart boundary itself.
+    const response = await authedFetch(path, { method: 'POST', body: formData })
     return handleResponse<T>(response)
 }
 
 /** Browsers' EventSource API can't set custom request headers, so the
  * token travels as a query parameter instead - the backend's
  * get_current_principal explicitly supports this for exactly this reason
- * (see app/auth.py). Never used for anything but opening an SSE stream. */
-export function sseUrl(path: string): string {
+ * (see app/auth.py). Never used for anything but opening an SSE stream.
+ * Async because an EventSource cannot retry a 401 the way fetch() can: the
+ * access token is renewed first if it is missing or about to expire. */
+export async function sseUrl(path: string): Promise<string> {
+    await ensureFreshToken()
     const token = getToken()
     // API_BASE_URL may be relative ("/api" behind nginx); new URL() throws
     // on a relative string without a base, so resolve against this origin.
@@ -123,9 +197,9 @@ export async function apiStream<E>(
     onEvent: (event: E) => void,
     signal?: AbortSignal,
 ): Promise<void> {
-    const response = await fetch(`${API_BASE_URL}${path}`, {
+    const response = await authedFetch(path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
         signal,
     })

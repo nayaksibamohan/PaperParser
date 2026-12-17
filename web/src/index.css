@@ -558,3 +558,63 @@ select {
 .chat-message p {
     white-space: pre-wrap;
 }
+
+/* --- Admin kill switch --- */
+
+.kill-switch {
+    margin-bottom: 1rem;
+    padding: 0.75rem 1rem;
+    border: 1px solid var(--color-error);
+    border-radius: var(--radius);
+    background: var(--color-error-bg);
+}
+
+.kill-switch-active {
+    border-width: 2px;
+}
+
+.kill-switch-row {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+}
+
+.kill-button {
+    padding: 0.5rem 1rem;
+    border: none;
+    border-radius: var(--radius);
+    background: #d62828;
+    color: #ffffff;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.kill-button:hover:not(:disabled) {
+    background: #b01f1f;
+}
+
+.kill-button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* While AI is off the button's job is to turn it back on, so it is green. */
+.kill-button-resume {
+    background: var(--color-success);
+}
+
+.kill-button-resume:hover:not(:disabled) {
+    background: #156f48;
+}
+
+.kill-info {
+    color: var(--color-error);
+}
+
+.kill-info-panel {
+    border-color: var(--color-error);
+    color: var(--color-text);
+    font-size: 0.85rem;
+    line-height: 1.4;
+}

@@ -108,7 +108,11 @@ def _get_or_create_by_object_key(session, object_key: str) -> Document:
 
 
 def create_document(
-    object_key: str, original_filename: str, owner_user_id: str | None, document_group_id: str | None = None
+    object_key: str,
+    original_filename: str,
+    owner_user_id: str | None,
+    document_group_id: str | None = None,
+    size_bytes: int | None = None,
 ) -> Document:
     if document_group_id is None:
         from app.document_groups import get_or_create_default_document_group
@@ -120,6 +124,7 @@ def create_document(
             original_filename=original_filename,
             owner_user_id=owner_user_id,
             document_group_id=document_group_id,
+            size_bytes=size_bytes,
             status=STATUS_UPLOADED,
         )
         session.add(document)
@@ -136,6 +141,7 @@ def create_document(
             document.original_filename = original_filename
             document.owner_user_id = owner_user_id
             document.document_group_id = document_group_id
+            document.size_bytes = size_bytes
             # Must clarify explicitly: this function expunges `document`
             # below before returning, and with autoflush disabled (see
             # app.db.get_session), expunging an object drops any of its
@@ -197,7 +203,7 @@ def update_status_if_exists(object_key: str, status: str, detail: str | None = N
     _bump_content_version_if_applicable(bump_group_id)
 
 
-def delete_document_and_events(document_id: str) -> None:
+def delete_document_and_events(document_id: str, purge_actions=None, reason: str = "deleted") -> None:
     """Removes a Document row and its DocumentEvent rows outright - there's
     no is_deactivated for a document, since the underlying S3 object is
     actually gone, not deactivated (ACCESS_CONTROL_DESIGN.md sec.4/9).
@@ -205,10 +211,20 @@ def delete_document_and_events(document_id: str) -> None:
     ON DELETE CASCADE (this database doesn't enforce foreign keys at all -
     see app/db.py), so an unlinked delete would leave them as silent
     orphans.
+
+    `purge_actions` (app.outbox.ALL_ACTIONS for a user delete) records the
+    cleanup this delete owes - vectors, the S3 object, tables, graph edges,
+    the dedup signature - in the SAME transaction, so the delete can never
+    commit without the promise to clean up after it (see app.outbox).
     """
     with get_session() as session:
+        document = session.query(Document).filter(Document.id == document_id).one_or_none()
         session.query(DocumentEvent).filter(DocumentEvent.document_id == document_id).delete()
         session.query(Document).filter(Document.id == document_id).delete()
+        if purge_actions and document is not None:
+            from app import outbox
+
+            outbox.enqueue(session, document.object_key, purge_actions, reason=reason)
 
 
 def get_document_by_object_key(object_key: str) -> Document | None:
@@ -222,7 +238,7 @@ def get_document_by_object_key(object_key: str) -> Document | None:
 _ALREADY_RETIRED_STATUSES = {STATUS_DELETED, STATUS_SUPERSEDED}
 
 
-def mark_superseded(object_key: str, superseded_by_document_id: str) -> Document | None:
+def mark_superseded(object_key: str, superseded_by_document_id: str, purge_actions=None) -> Document | None:
     """Retires an older version of a paper in favor of a newer upload
     detected as its near-duplicate (see worker.py's _handle_duplicate) -
     sets status=STATUS_SUPERSEDED and records which document replaced it.
@@ -230,6 +246,11 @@ def mark_superseded(object_key: str, superseded_by_document_id: str) -> Document
     already deleted or superseded - the expected, normal precondition is
     STATUS_DONE (a fully-indexed document becoming outdated), not something
     to guard against.
+
+    `purge_actions` (app.outbox.DERIVED_ACTIONS from the worker) records the
+    cleanup the retired version owes in the SAME transaction as the status
+    change: otherwise a crash right after "superseded" was committed would
+    leave its chunks searchable forever.
     """
     bump_group_id = None
     with get_session() as session:
@@ -241,6 +262,10 @@ def mark_superseded(object_key: str, superseded_by_document_id: str) -> Document
         document.superseded_by_document_id = superseded_by_document_id
         bump_group_id = document.document_group_id
         session.add(DocumentEvent(document_id=document.id, stage=STATUS_SUPERSEDED, message=document.status_detail))
+        if purge_actions:
+            from app import outbox
+
+            outbox.enqueue(session, object_key, purge_actions, reason="superseded")
         session.flush()
         session.expunge(document)
     _bump_content_version_if_applicable(bump_group_id)

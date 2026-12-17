@@ -251,15 +251,17 @@ GROUNDED_ANSWER_STREAM = PromptSpec(
 
 TEXT_TO_SQL = PromptSpec(
     prompt_id="text_to_sql",
-    version="1.1.0",
+    version="1.2.0",
     model="gpt-4o-mini",
     created=date(2025, 1, 15),
-    description="Translates a natural-language question into a read-only DuckDB SELECT statement.",
+    description="Translates a natural-language question into a read-only PostgreSQL SELECT statement.",
     expected_output="a single SQL SELECT statement, or the literal string NOT_APPLICABLE",
     template=(
         "{defense}\n\n"
-        "You translate questions into DuckDB SQL SELECT statements over the following tables.\n"
-        "Only use SELECT. Never use INSERT/UPDATE/DELETE/DROP/ATTACH/COPY/PRAGMA. "
+        "You translate questions into PostgreSQL SELECT statements over the following tables.\n"
+        "Refer to tables and columns exactly as listed (e.g. table_ab12cd34ef56.col_0); "
+        "numeric columns are double precision, everything else is text.\n"
+        "Only use SELECT. Never use INSERT/UPDATE/DELETE/DROP/CREATE/COPY/SET or any pg_* function. "
         "If the question cannot be answered from these tables, respond with exactly: NOT_APPLICABLE\n\n"
         "Table schemas:\n{schemas}\n\n"
         "Question: {question}\n\n"
@@ -269,15 +271,17 @@ TEXT_TO_SQL = PromptSpec(
 
 TEXT_TO_SQL_REPAIR = PromptSpec(
     prompt_id="text_to_sql_repair",
-    version="1.0.0",
+    version="1.1.0",
     model="gpt-4o-mini",
     created=date(2025, 2, 1),
     description="Retries text-to-SQL generation after the first attempt was rejected by validation.",
     expected_output="a single SQL SELECT statement, or the literal string NOT_APPLICABLE",
     template=(
         "{defense}\n\n"
-        "You translate questions into DuckDB SQL SELECT statements over the following tables.\n"
-        "Only use SELECT. Never use INSERT/UPDATE/DELETE/DROP/ATTACH/COPY/PRAGMA. "
+        "You translate questions into PostgreSQL SELECT statements over the following tables.\n"
+        "Refer to tables and columns exactly as listed (e.g. table_ab12cd34ef56.col_0); "
+        "numeric columns are double precision, everything else is text.\n"
+        "Only use SELECT. Never use INSERT/UPDATE/DELETE/DROP/CREATE/COPY/SET or any pg_* function. "
         "If the question cannot be answered from these tables, respond with exactly: NOT_APPLICABLE\n\n"
         "Table schemas:\n{schemas}\n\n"
         "Question: {question}\n\n"

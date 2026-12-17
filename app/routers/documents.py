@@ -6,12 +6,15 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response, StreamingResponse
 
+from app import cost_budget, telemetry
 from app.auth import Principal, get_current_principal
 from app.aws_clients import build_s3_client
 from app.config import settings
 from app.doc_status import (
+    STATUS_UPLOADED,
     STREAM_TERMINAL_STATUSES,
     TERMINAL_STATUSES,
     create_document,
@@ -28,8 +31,17 @@ from app.document_groups import (
     user_can_upload,
 )
 from app.logging_config import get_logger
-from app.qdrant_store import delete_points_for_file, get_qdrant_client
+from app import outbox
+from app.index_writer import set_document_group_everywhere
+from app.qdrant_store import get_qdrant_client
+from app.malware_scan import scan_upload_or_reject
 from app.schemas import DocumentEventResponse, DocumentResponse
+from app.upload_validation import (
+    check_upload_quota,
+    read_upload_limited,
+    sanitize_display_filename,
+    validate_pdf,
+)
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -49,10 +61,16 @@ DOCUMENT_STREAM_MAX_SECONDS = 1800
 # key free of anything that would need URL-escaping or could be misread as
 # a directory separator.
 _UNSAFE_OBJECT_KEY_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+# Keeps S3 keys (and the 1024-char object_key column) comfortably short however
+# long the client-supplied name is; the original name lives in original_filename.
+_MAX_OBJECT_KEY_BASENAME_CHARS = 100
 
 
 def _safe_object_key(filename: str) -> str:
     base = _UNSAFE_OBJECT_KEY_CHARS.sub("_", Path(filename).name) or "upload.pdf"
+    if len(base) > _MAX_OBJECT_KEY_BASENAME_CHARS:
+        stem, dot, ext = base.rpartition(".")
+        base = f"{stem[: _MAX_OBJECT_KEY_BASENAME_CHARS - len(ext) - 1]}.{ext}" if dot and len(ext) <= 10 else base[:_MAX_OBJECT_KEY_BASENAME_CHARS]
     return f"{uuid.uuid4()}_{base}"
 
 
@@ -83,13 +101,23 @@ def _can_reach_document(document, principal: Principal) -> bool:
     return principal.role == "admin" or is_group_reachable_by_user(principal.id, document.document_group_id)
 
 
+def _relabel_chunks_best_effort(object_key: str, document_group_id: str) -> None:
+    """Never fails the upload: the worker re-checks the group itself when it
+    finishes indexing, and `reindex verify` audits labels."""
+    try:
+        set_document_group_everywhere(get_qdrant_client(), settings.qdrant_collection, object_key, document_group_id)
+    except Exception:
+        logger.exception("document_group_relabel_failed", extra={"object_key": object_key})
+
+
 @router.post("/documents", response_model=DocumentResponse, status_code=201)
 async def upload_document(
     file: UploadFile = File(...),
     document_group_id: str = Form(...),
     principal: Principal = Depends(get_current_principal),
 ):
-    filename = file.filename or "upload.pdf"
+    # What the UI/logs show: no path parts, control or bidi-override characters.
+    filename = sanitize_display_filename(file.filename)
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported")
 
@@ -98,11 +126,23 @@ async def upload_document(
     if not user_can_upload(principal, document_group_id):
         raise HTTPException(status_code=403, detail="No active User Group grants upload access to this Document Group")
 
-    content = await file.read()
-    if not content.startswith(b"%PDF-"):
-        raise HTTPException(status_code=400, detail="File does not look like a valid PDF")
+    # Cheapest refusals first, before the body is read: an account that is out
+    # of budget or of uploads for today costs us nothing but these queries.
+    # (Ingestion is the most expensive thing a user can trigger: every page is
+    # OCR'd, embedded and run through several LLM calls.)
+    await run_in_threadpool(cost_budget.enforce_budget, principal)
+    await run_in_threadpool(check_upload_quota, principal, None)
+
+    # Bounded read, then magic bytes + pypdf structure/page-count checks (CPU
+    # work, so off the event loop), then the storage quota with the real size,
+    # then the optional virus scan. Nothing reaches S3 unless all of it passes.
+    content = await read_upload_limited(file, settings.max_upload_bytes)
+    await run_in_threadpool(validate_pdf, content)
+    await run_in_threadpool(check_upload_quota, principal, len(content))
+    await run_in_threadpool(scan_upload_or_reject, content)
 
     object_key = _safe_object_key(filename)
+    telemetry.set_attributes(**{"document.object_key": object_key, "document.size_bytes": len(content)})
     build_s3_client().put_object(
         Bucket=settings.s3_bucket_name,
         Key=object_key,
@@ -112,6 +152,10 @@ async def upload_document(
         # previously stored unencrypted. LocalStack (dev) accepts this
         # parameter as a no-op; real AWS S3 encrypts the object server-side.
         ServerSideEncryption="AES256",
+        # The S3 -> SQS notification carries no trace context, so the upload's
+        # trace id rides along as object metadata; the worker reads it back
+        # (worker._upload_trace_carrier) and continues the same trace.
+        Metadata=telemetry.inject_traceparent(),
     )
 
     # Every principal - including the service (X-API-KEY) and anonymous
@@ -122,7 +166,14 @@ async def upload_document(
     # fallback), never for a real caller of POST /documents. Access is
     # governed by document_group_id, not owner_user_id, from here on
     # (ACCESS_CONTROL_DESIGN.md sec.4).
-    document = create_document(object_key, filename, principal.id, document_group_id=document_group_id)
+    document = create_document(
+        object_key, filename, principal.id, document_group_id=document_group_id, size_bytes=len(content)
+    )
+    if document.status != STATUS_UPLOADED:
+        # create_document claimed a row the worker had already created (the
+        # S3 event beat this INSERT): the worker may have stamped the chunks
+        # with the default group before this upload's real group was known.
+        _relabel_chunks_best_effort(document.object_key, document.document_group_id)
     logger.info(
         "document_uploaded",
         extra={"object_key": object_key, "owner_user_id": principal.id, "document_group_id": document_group_id},
@@ -164,15 +215,25 @@ def delete_document_endpoint(document_id: str, principal: Principal = Depends(ge
             raise HTTPException(status_code=400, detail="Document is still processing")
         raise HTTPException(status_code=403, detail="Only the uploader or an admin may delete this document")
 
-    # Fixed order (ACCESS_CONTROL_DESIGN.md sec.4): Qdrant points, then the
-    # S3 object, then the SQL rows - both the Qdrant filter-delete and
-    # the S3 delete are no-ops on an already-gone target, so a failure at
-    # any point before the SQL step leaves the document exactly as it was
-    # and safe to retry in full.
-    delete_points_for_file(get_qdrant_client(), settings.qdrant_collection, document.object_key)
-    build_s3_client().delete_object(Bucket=settings.s3_bucket_name, Key=document.object_key)
-    delete_document_and_events(document_id)
+    # Decide in Postgres, clean up afterwards (app.outbox). One transaction
+    # removes the Document AND records every cleanup step it owes (vectors, the
+    # S3 object, tables, graph edges, dedup signature), so the delete can never
+    # commit without the promise to clean up - and a crash or an outage of
+    # Qdrant/S3 right now no longer leaves the stores disagreeing: the
+    # background runner finishes whatever this request could not.
+    delete_document_and_events(document_id, purge_actions=outbox.ALL_ACTIONS, reason="deleted")
     bump_content_version(document.document_group_id)
+    # Try the steps right away so the common case is complete before we
+    # answer. A failure is not the user's problem: the entries stay queued.
+    try:
+        result = outbox.process_pending(object_key=document.object_key)
+        if result.retried or result.dead:
+            logger.warning(
+                "document_cleanup_deferred",
+                extra={"document_id": document_id, "object_key": document.object_key, "retried": result.retried},
+            )
+    except Exception:
+        logger.exception("document_cleanup_deferred", extra={"document_id": document_id, "object_key": document.object_key})
     logger.info("document_deleted", extra={"document_id": document_id, "object_key": document.object_key})
     return Response(status_code=204)
 

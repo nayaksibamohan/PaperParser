@@ -6,7 +6,8 @@ grounded generation with citations, gated by an AI-judge faithfulness
 check), /ask/stream (token-streamed generation), and /ask/agentic
 (model-driven tool-calling alternative to /ask).
 
-Tracing note: every request generates a trace_id (str(uuid.uuid4())) bound
+Tracing note: every request gets a trace_id (the OpenTelemetry trace id when
+tracing is enabled - app.telemetry.new_trace_id - otherwise str(uuid.uuid4())) bound
 via app.trace_context for the duration of the request. A logging.Filter
 (app.logging_config.TraceIdFilter) stamps that trace_id onto every log
 record emitted anywhere in the call graph - including app/retrieval.py,
@@ -40,8 +41,10 @@ from starlette.responses import StreamingResponse
 
 from app.agent import UNABLE_TO_COMPLETE_TEMPLATE, agentic_ask
 from app.auth import Principal, get_current_principal
+from app import telemetry
 from app.cache import get_cached, make_cache_key, set_cached
 from app.config import settings
+from app import cost_budget
 from app.cost_tracking import get_request_cost, reset_request_cost
 from app.document_groups import GroupAccessDenied, resolve_query_scope
 from app.feedback_store import remember_qa
@@ -150,6 +153,7 @@ def _citations_payload(citations: list[Citation]) -> list[dict]:
     return [c.model_dump() for c in citations]
 
 
+@telemetry.traced("access.resolve_scope")
 def _resolve_scope_or_error(
     principal: Principal,
     user_group_id: str,
@@ -164,6 +168,13 @@ def _resolve_scope_or_error(
     why every caller below calls this first, unconditionally, before
     touching the cache at all.
     """
+    telemetry.set_attributes(
+        **{
+            "enduser.id": principal.id,
+            "paperparser.user_group_id": user_group_id,
+            "paperparser.document_group_id": document_group_id,
+        }
+    )
     try:
         return resolve_query_scope(
             principal, user_group_id, document_group_id, filenames
@@ -181,9 +192,11 @@ def search(
     request: SearchRequest,
     principal: Principal = Depends(get_current_principal),
 ):
-    trace_id = str(uuid.uuid4())
-    with bind_trace_id(trace_id):
+    trace_id = telemetry.new_trace_id()
+    with bind_trace_id(trace_id, user_id=principal.id):
         start = time.monotonic()
+        # Before any work: over budget / kill switch -> 429/503 + Retry-After.
+        cost_budget.enforce_budget(principal)
         reset_request_cost()
 
         pii_types = scan_for_pii(request.query)
@@ -230,6 +243,7 @@ def search(
             top_k=request.top_k,
         )
         cached = get_cached(cache_key)
+        telemetry.set_attributes(**{"cache.hit": cached is not None})
         if cached is not None:
             logger.info("search_cache_hit")
             elapsed = time.monotonic() - start
@@ -259,6 +273,8 @@ def search(
             settings.qdrant_collection,
             request.query,
             filenames=scope.object_keys,
+            document_group_id=scope.document_group_id,
+            narrowed=scope.narrowed,
             final_limit=max(
                 request.top_k, settings.retrieval_prefetch_limit // 2
             ),
@@ -318,9 +334,11 @@ def ask(
     request: AskRequest,
     principal: Principal = Depends(get_current_principal),
 ):
-    trace_id = str(uuid.uuid4())
-    with bind_trace_id(trace_id):
+    trace_id = telemetry.new_trace_id()
+    with bind_trace_id(trace_id, user_id=principal.id):
         start = time.monotonic()
+        # Before any work: over budget / kill switch -> 429/503 + Retry-After.
+        cost_budget.enforce_budget(principal)
         reset_request_cost()
 
         pii_types = scan_for_pii(request.question)
@@ -375,6 +393,7 @@ def ask(
             history_fingerprint=_history_fingerprint(history),
         )
         cached = get_cached(cache_key)
+        telemetry.set_attributes(**{"cache.hit": cached is not None})
         if cached is not None:
             logger.info("ask_cache_hit")
             payload = cached["response"]
@@ -431,6 +450,8 @@ def ask(
             settings.qdrant_collection,
             rewritten_question,
             filenames=scope.object_keys,
+            document_group_id=scope.document_group_id,
+            narrowed=scope.narrowed,
         )
         ASK_STAGE_LATENCY.labels(stage="retrieval").observe(
             time.monotonic() - t0
@@ -531,9 +552,11 @@ def ask_stream(
     request: AskRequest,
     principal: Principal = Depends(get_current_principal),
 ):
-    trace_id = str(uuid.uuid4())
-    with bind_trace_id(trace_id):
+    trace_id = telemetry.new_trace_id()
+    with bind_trace_id(trace_id, user_id=principal.id):
         start = time.monotonic()
+        # Before any work: over budget / kill switch -> 429/503 + Retry-After.
+        cost_budget.enforce_budget(principal)
 
         pii_types = scan_for_pii(request.question)
         if pii_types:
@@ -584,6 +607,7 @@ def ask_stream(
             history_fingerprint=_history_fingerprint(history),
         )
         cached = get_cached(cache_key)
+        telemetry.set_attributes(**{"cache.hit": cached is not None})
 
         if cached is not None:
             logger.info("ask_stream_cache_hit")
@@ -594,10 +618,10 @@ def ask_stream(
                 # this module's top-level docstring and app.trace_context for
                 # why. This generator has two yields, so trace_id must be
                 # re-established after each one, not just set once at the top.
-                set_trace_id_for_segment(trace_id)
+                set_trace_id_for_segment(trace_id, principal.id)
                 yield f"data: {json.dumps({'delta': payload['answer']})}\n"
 
-                set_trace_id_for_segment(trace_id)
+                set_trace_id_for_segment(trace_id, principal.id)
                 remember_qa(
                     trace_id,
                     request.question,
@@ -657,6 +681,8 @@ def ask_stream(
                 settings.qdrant_collection,
                 rewritten_question,
                 filenames=scope.object_keys,
+                document_group_id=scope.document_group_id,
+                narrowed=scope.narrowed,
             )
             ASK_STAGE_LATENCY.labels(stage="retrieval").observe(
                 time.monotonic() - t0
@@ -719,7 +745,7 @@ def ask_stream(
             # top of every segment that runs after a yield - the loop body,
             # the post-loop code, and the exception handler - not just once
             # at the top of the function.
-            set_trace_id_for_segment(trace_id)
+            set_trace_id_for_segment(trace_id, principal.id)
             full_answer_parts: list[str] = []
             pending = ""
             pii_types_found: list[str] = []
@@ -732,7 +758,7 @@ def ask_stream(
                     for delta in generate_grounded_answer_stream(
                         rewritten_question, context_blocks
                     ):
-                        set_trace_id_for_segment(trace_id)
+                        set_trace_id_for_segment(trace_id, principal.id)
                         full_answer_parts.append(delta)
                         pending += delta
 
@@ -764,7 +790,7 @@ def ask_stream(
                             yield f"data: {json.dumps({'delta': pending[:release_len]})}\n"
                             pending = pending[release_len:]
 
-                    set_trace_id_for_segment(trace_id)
+                    set_trace_id_for_segment(trace_id, principal.id)
                     ASK_STAGE_LATENCY.labels(stage="generation").observe(
                         time.monotonic() - t_gen0
                     )
@@ -886,7 +912,7 @@ def ask_stream(
                 }
                 yield f"data: {json.dumps(done_payload)}\n"
             except Exception:
-                set_trace_id_for_segment(trace_id)
+                set_trace_id_for_segment(trace_id, principal.id)
                 logger.exception("ask_stream_generation_failed")
                 yield f"data: {json.dumps({'error': 'generation_failed', 'trace_id': trace_id})}\n"
 
@@ -916,9 +942,11 @@ def ask_agentic(
     per tool call).
     """
 
-    trace_id = str(uuid.uuid4())
-    with bind_trace_id(trace_id):
+    trace_id = telemetry.new_trace_id()
+    with bind_trace_id(trace_id, user_id=principal.id):
         start = time.monotonic()
+        # Before any work: over budget / kill switch -> 429/503 + Retry-After.
+        cost_budget.enforce_budget(principal)
         reset_request_cost()
 
         pii_types = scan_for_pii(request.question)
@@ -972,6 +1000,7 @@ def ask_agentic(
             history_fingerprint=_history_fingerprint(history),
         )
         cached = get_cached(cache_key)
+        telemetry.set_attributes(**{"cache.hit": cached is not None})
         if cached is not None:
             logger.info("ask_agentic_cache_hit")
             payload = cached["response"]
@@ -1019,6 +1048,8 @@ def ask_agentic(
             request.question,
             history=history,
             filenames=scope.object_keys,
+            document_group_id=scope.document_group_id,
+            filenames_narrowed=scope.narrowed,
             max_iterations=request.max_iterations,
         )
         ASK_STAGE_LATENCY.labels(stage="agentic_loop").observe(

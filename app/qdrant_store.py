@@ -10,14 +10,22 @@ Two production gaps this closes versus the original worker:
 """
 
 import uuid
+from dataclasses import dataclass
 from functools import lru_cache
+from typing import Iterator
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
+    CreateAlias,
+    CreateAliasOperation,
+    DeleteAlias,
+    DeleteAliasOperation,
     Distance,
     FieldCondition,
     Filter,
     FilterSelector,
+    HnswConfigDiff,
     KeywordIndexParams,
     MatchValue,
     PointIdsList,
@@ -36,6 +44,47 @@ logger = get_logger(__name__)
 _STAGING_COLLECTION_SUFFIX = "_staging"
 
 RELATIONAL_PAYLOAD_FIELDS = ["tools", "technologies", "strategies", "parent_id", "filename", "page_number"]
+
+# Payload field every point of a schema-2 index carries, indexed as Qdrant's
+# multitenancy "tenant" key (groups a Document Group's vectors together on
+# disk). A query filters on this instead of on a list of filenames.
+TENANT_FIELD = "document_group_id"
+LEGACY_SCHEMA_VERSION = 1
+GROUP_FILTER_SCHEMA_VERSION = 2
+
+
+@dataclass(frozen=True)
+class IndexSpec:
+    """Everything needed to create, write to, or query one physical Qdrant
+    collection consistently: the models its vectors were built with (a query
+    must be embedded with the SAME models) and its payload layout."""
+
+    collection_name: str
+    embedding_model: str
+    embedding_dim: int
+    sparse_model: str
+    payload_schema_version: int = GROUP_FILTER_SCHEMA_VERSION
+
+    @property
+    def supports_group_filter(self) -> bool:
+        return self.payload_schema_version >= GROUP_FILTER_SCHEMA_VERSION
+
+    @property
+    def dense_key(self) -> tuple[str, int]:
+        return (self.embedding_model, self.embedding_dim)
+
+
+def default_index_spec(collection_name: str, payload_schema_version: int = LEGACY_SCHEMA_VERSION) -> IndexSpec:
+    """The spec of a collection nothing is registered for (a collection
+    created before index versions existed): the configured models, legacy
+    payload layout - i.e. exactly what the application did before."""
+    return IndexSpec(
+        collection_name=collection_name,
+        embedding_model=settings.openai_embedding_model,
+        embedding_dim=settings.openai_embedding_dim,
+        sparse_model=settings.qdrant_sparse_model,
+        payload_schema_version=payload_schema_version,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -62,7 +111,13 @@ def warn_if_insecure_transport() -> None:
 
 
 @qdrant_retry()
-def ensure_collection(client: QdrantClient, collection_name: str) -> None:
+def ensure_collection(client: QdrantClient, collection_name: str, spec: IndexSpec | None = None) -> None:
+    """Creates the collection if missing. Without a `spec` it gets the legacy
+    layout (configured dim, no tenant index) - what every caller got before
+    index versions existed. With a schema-2 spec it also gets the tenant
+    index on document_group_id (created BEFORE any data is written, which
+    Qdrant requires for the tenant layout / per-tenant graphs to take
+    effect)."""
     try:
         client.get_collection(collection_name=collection_name)
         logger.info("collection_found", extra={"collection": collection_name})
@@ -70,12 +125,25 @@ def ensure_collection(client: QdrantClient, collection_name: str) -> None:
     except Exception:
         pass
 
+    effective = spec or default_index_spec(collection_name)
     logger.info("creating_collection", extra={"collection": collection_name})
+    create_kwargs = {}
+    if effective.supports_group_filter and settings.qdrant_per_tenant_hnsw:
+        # No global graph; one small graph per document group.
+        create_kwargs["hnsw_config"] = HnswConfigDiff(m=0, payload_m=16)
     client.create_collection(
         collection_name=collection_name,
-        vectors_config={"text-dense": VectorParams(size=settings.openai_embedding_dim, distance=Distance.COSINE)},
+        vectors_config={"text-dense": VectorParams(size=effective.embedding_dim, distance=Distance.COSINE)},
         sparse_vectors_config={"text-sparse": SparseVectorParams()},
+        **create_kwargs,
     )
+    if effective.supports_group_filter:
+        client.create_payload_index(
+            collection_name=collection_name,
+            field_name=TENANT_FIELD,
+            field_schema=KeywordIndexParams(type="keyword", is_tenant=True),
+        )
+        logger.info("payload_index_created", extra={"field": TENANT_FIELD, "tenant": True})
     for field_name in RELATIONAL_PAYLOAD_FIELDS:
         client.create_payload_index(
             collection_name=collection_name,
@@ -131,7 +199,12 @@ class StagingPromotionError(Exception):
 
 
 def promote_points(
-    client: QdrantClient, staging_collection: str, production_collection: str, points: list[PointStruct]
+    client: QdrantClient,
+    staging_collection: str,
+    production_collection: str,
+    points: list[PointStruct],
+    spec: IndexSpec | None = None,
+    ensure_production: bool = True,
 ) -> None:
     """Upserts to a staging collection first, verifies every point actually
     landed (retrieved back by id), and only then upserts the same points to
@@ -144,11 +217,18 @@ def promote_points(
 
     Raises StagingPromotionError (never touching production) if verification
     fails, rather than silently promoting an incomplete write.
+
+    `spec` gives the staging collection the same vector layout as the target
+    (a candidate index may use a different embedding dimension).
+    `ensure_production=False` is used for registered index versions: they
+    must already exist, and silently CREATING one here would, in the moment
+    between a legacy collection's deletion and its alias being created,
+    recreate a collection under the alias's name and block the alias.
     """
     if not points:
         return
 
-    ensure_collection(client, staging_collection)
+    ensure_collection(client, staging_collection, spec)
     upsert_points(client, staging_collection, points)
 
     point_ids = [point.id for point in points]
@@ -161,7 +241,8 @@ def promote_points(
             f"found {len(retrieved)}"
         )
 
-    ensure_collection(client, production_collection)
+    if ensure_production:
+        ensure_collection(client, production_collection, spec)
     upsert_points(client, production_collection, points)
     logger.info(
         "points_promoted_from_staging",
@@ -177,3 +258,111 @@ def build_point(point_id: str, dense_vector: list[float], sparse_vector: SparseV
         vector={"text-dense": dense_vector, "text-sparse": sparse_vector},
         payload=payload,
     )
+
+
+# ---------------------------------------------------------------------------
+# Aliases
+# ---------------------------------------------------------------------------
+
+
+def get_alias_target(client: QdrantClient, alias_name: str) -> str | None:
+    """The physical collection `alias_name` currently points at, or None if
+    no such alias exists."""
+    for alias in client.get_aliases().aliases:
+        if alias.alias_name == alias_name:
+            return alias.collection_name
+    return None
+
+
+def set_alias(client: QdrantClient, alias_name: str, collection_name: str) -> None:
+    """Points `alias_name` at `collection_name`. Re-pointing an existing alias
+    is ONE atomic request (delete + create in the same operation list): a
+    concurrent search sees the old collection or the new one, never neither."""
+    operations = []
+    if get_alias_target(client, alias_name) is not None:
+        operations.append(DeleteAliasOperation(delete_alias=DeleteAlias(alias_name=alias_name)))
+    operations.append(
+        CreateAliasOperation(create_alias=CreateAlias(collection_name=collection_name, alias_name=alias_name))
+    )
+    client.update_collection_aliases(change_aliases_operations=operations)
+    logger.info("alias_set", extra={"alias": alias_name, "collection": collection_name})
+
+
+def collection_exists(client: QdrantClient, collection_name: str) -> bool:
+    return bool(client.collection_exists(collection_name))
+
+
+# ---------------------------------------------------------------------------
+# Bulk reads / maintenance used by app.reindex
+# ---------------------------------------------------------------------------
+
+
+@qdrant_retry()
+def _scroll_page(client, collection_name, limit, offset, with_payload, with_vectors, scroll_filter):
+    return client.scroll(
+        collection_name=collection_name,
+        scroll_filter=scroll_filter,
+        limit=limit,
+        offset=offset,
+        with_payload=with_payload,
+        with_vectors=with_vectors,
+    )
+
+
+def scroll_points(
+    client: QdrantClient,
+    collection_name: str,
+    batch_size: int = 256,
+    with_payload=True,
+    with_vectors=False,
+    scroll_filter: Filter | None = None,
+) -> Iterator[list]:
+    """Yields every point of a collection (or of a filter) page by page."""
+    offset = None
+    while True:
+        points, offset = _scroll_page(
+            client, collection_name, batch_size, offset, with_payload, with_vectors, scroll_filter
+        )
+        if points:
+            yield points
+        if offset is None:
+            return
+
+
+def filename_filter(filename: str) -> Filter:
+    return Filter(must=[FieldCondition(key="filename", match=MatchValue(value=filename))])
+
+
+@qdrant_retry()
+def count_points(client: QdrantClient, collection_name: str, filename: str | None = None) -> int:
+    return client.count(
+        collection_name=collection_name,
+        count_filter=filename_filter(filename) if filename else None,
+        exact=True,
+    ).count
+
+
+@qdrant_retry()
+def set_group_for_file(client: QdrantClient, collection_name: str, filename: str, document_group_id: str) -> None:
+    """Re-labels every point of one paper with a new document group - a
+    payload-only update (no re-embedding). Needed when a document's group
+    changes after its chunks were written."""
+    client.set_payload(
+        collection_name=collection_name,
+        payload={TENANT_FIELD: document_group_id},
+        points=filename_filter(filename),
+    )
+    logger.info(
+        "document_group_label_updated",
+        extra={"paper_filename": filename, "collection": collection_name, "document_group_id": document_group_id},
+    )
+
+
+@qdrant_retry()
+def delete_collection(client: QdrantClient, collection_name: str) -> None:
+    client.delete_collection(collection_name=collection_name)
+    logger.info("collection_deleted", extra={"collection": collection_name})
+
+
+def is_collection_missing_error(exc: Exception) -> bool:
+    return isinstance(exc, UnexpectedResponse) and getattr(exc, "status_code", None) == 404

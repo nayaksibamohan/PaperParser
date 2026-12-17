@@ -30,7 +30,7 @@ import os
 import time
 from pathlib import Path
 
-from app.cache import LRUTTLCache
+from app.cache import LRUTTLCache, SharedTTLStore
 from app.eval_synthesis import append_to_eval_dataset
 from app.finetune_data import log_training_example
 from app.logging_config import get_logger
@@ -42,7 +42,16 @@ FEEDBACK_LOG_PATH = os.environ.get("FEEDBACK_LOG_PATH", "./data/feedback.jsonl")
 _QA_STORE_MAX_SIZE = int(os.environ.get("FEEDBACK_QA_STORE_MAX_SIZE", "1000"))
 _QA_STORE_TTL_SECONDS = int(os.environ.get("FEEDBACK_QA_STORE_TTL_SECONDS", str(24 * 3600)))
 
-_qa_store = LRUTTLCache(max_size=_QA_STORE_MAX_SIZE, ttl_seconds=_QA_STORE_TTL_SECONDS)
+# Shared through Redis when configured: POST /feedback is a separate request
+# from the /ask it rates and, behind a load balancer, usually lands on a
+# DIFFERENT replica - with a per-process store most feedback would be answered
+# "unknown trace_id" (404) as soon as there is more than one replica. Without
+# Redis this is the same in-process LRU as before.
+_qa_store = SharedTTLStore(
+    "qa",
+    LRUTTLCache(max_size=_QA_STORE_MAX_SIZE, ttl_seconds=_QA_STORE_TTL_SECONDS),
+    _QA_STORE_TTL_SECONDS,
+)
 
 
 def remember_qa(trace_id: str, question: str, answer: str, citations: list[dict] | None = None) -> None:

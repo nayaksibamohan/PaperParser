@@ -12,6 +12,7 @@ import {
     deleteDocument,
     getAdminCosts,
     getDocumentGroup,
+    getLlmKillSwitch,
     getUserGroup,
     grantDocumentGroupAssociation,
     listAdminDocuments,
@@ -27,6 +28,7 @@ import {
     rejectOnboardingRequest,
     removeUserGroupMember,
     revokeDocumentGroupAssociation,
+    setLlmKillSwitch,
     transferUserGroupOwnership,
     updateAdminUser,
     updateDocumentGroup,
@@ -40,6 +42,7 @@ import type {
     DocumentGroupAssociationResponse,
     DocumentGroupResponse,
     DocumentResponse,
+    LlmKillSwitchResponse,
     OnboardingRequestResponse,
     Role,
     SessionResponse,
@@ -74,6 +77,7 @@ export function AdminPage() {
     return (
         <div>
             <h1>{isAdmin ? 'Admin' : 'Groups'}</h1>
+            {isAdmin && <KillSwitchPanel />}
             <nav className="tabs">
                 {visibleTabs.map((t) => (
                     <button key={t} className={tab === t ? 'active' : ''} onClick={() => setTab(t)}>
@@ -88,6 +92,89 @@ export function AdminPage() {
             {tab === 'user-groups' && <UserGroupsTab />}
             {tab === 'document-groups' && <DocumentGroupsTab />}
         </div>
+    )
+}
+
+function KillSwitchPanel() {
+    const [state, setState] = useState<LlmKillSwitchResponse | null>(null)
+    const [infoOpen, setInfoOpen] = useState(false)
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState<string | null>(null)
+
+    useEffect(() => {
+        getLlmKillSwitch()
+            .then(setState)
+            .catch(() => setError('Could not read the kill switch state'))
+    }, [])
+
+    async function toggle() {
+        if (!state) return
+        const turnOn = !state.enabled
+        const message = turnOn
+            ? 'Stop ALL AI features for EVERY user now (asking questions, search and uploads)?'
+            : 'Turn AI features back on for everyone?'
+        if (!window.confirm(message)) return
+        setBusy(true)
+        setError(null)
+        try {
+            setState(await setLlmKillSwitch(turnOn))
+        } catch (err) {
+            setError(err instanceof ApiError ? String(err.detail) : 'Failed to change the kill switch')
+        } finally {
+            setBusy(false)
+        }
+    }
+
+    const active = state?.enabled ?? false
+    const locked = state?.forced_by_environment ?? false
+
+    return (
+        <section className={`kill-switch ${active ? 'kill-switch-active' : ''}`}>
+            <div className="kill-switch-row">
+                <button
+                    type="button"
+                    className={`kill-button ${active ? 'kill-button-resume' : ''}`}
+                    onClick={toggle}
+                    disabled={!state || busy || (locked && active)}
+                >
+                    {active ? 'Resume AI features' : 'Kill switch: stop all AI'}
+                </button>
+                <button
+                    type="button"
+                    className="info-button kill-info"
+                    aria-label={infoOpen ? 'Hide kill switch explanation' : 'Show kill switch explanation'}
+                    aria-expanded={infoOpen}
+                    title="What does this do?"
+                    onClick={() => setInfoOpen((value) => !value)}
+                >
+                    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                        <circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" strokeWidth="1.3" />
+                        <circle cx="8" cy="4.9" r="0.9" fill="currentColor" />
+                        <path d="M8 7.2v4.3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                    </svg>
+                </button>
+                {state && (
+                    <span className={`badge ${active ? 'badge-error' : 'badge-success'}`}>
+                        {active ? 'AI is OFF' : 'AI is ON'}
+                    </span>
+                )}
+            </div>
+            {infoOpen && (
+                <div className="info-panel kill-info-panel" role="note">
+                    <strong>Use with caution.</strong> This is an emergency stop for runaway AI cost or abuse. While
+                    it is on, every user gets a &quot;temporarily disabled&quot; error (HTTP 503) on asking questions,
+                    search and document uploads, on all servers at once. Login, browsing documents and history keep
+                    working. Requests already running may finish. Turn it back off with the same button.
+                </div>
+            )}
+            {locked && (
+                <p className="form-error">
+                    The kill switch is forced on by the server environment (LLM_KILL_SWITCH) and cannot be turned off
+                    here.
+                </p>
+            )}
+            {error && <p className="form-error">{error}</p>}
+        </section>
     )
 }
 
@@ -161,7 +248,7 @@ function UsersTab() {
                     onChange={(e) => setExistingGroupId(e.target.value)}
                     aria-label="Add to existing group"
                 >
-                    <option value="">New personal group</option>
+                    <option value="">No group (assign later)</option>
                     {groups.map((group) => (
                         <option key={group.id} value={group.id}>
                             {group.name}
@@ -650,11 +737,23 @@ function UserGroupDetail({ groupId, onChanged }: { groupId: string; onChanged: (
         event.preventDefault()
         setError(null)
         try {
-            await updateUserGroup(groupId, { name: nameEdit, description: descEdit || undefined })
+            await updateUserGroup(groupId, { description: descEdit || undefined })
             refresh()
             onChanged()
         } catch (err) {
             setError(err instanceof ApiError ? String(err.detail) : 'Update failed')
+        }
+    }
+
+    async function handleRename(event: FormEvent) {
+        event.preventDefault()
+        setError(null)
+        try {
+            await updateUserGroup(groupId, { name: nameEdit.trim() })
+            refresh()
+            onChanged()
+        } catch (err) {
+            setError(err instanceof ApiError ? String(err.detail) : 'Rename failed')
         }
     }
 
@@ -727,11 +826,22 @@ function UserGroupDetail({ groupId, onChanged }: { groupId: string; onChanged: (
             {detail.is_deactivated && <span className="badge badge-error">deactivated</span>}
             {error && <p className="form-error">{error}</p>}
 
+            <form className="inline-form" onSubmit={handleRename}>
+                <input
+                    aria-label="Group name"
+                    placeholder="Group name"
+                    value={nameEdit}
+                    onChange={(e) => setNameEdit(e.target.value)}
+                    required
+                />
+                <button type="submit" className="btn btn-secondary" disabled={!nameEdit.trim() || nameEdit.trim() === detail.name}>
+                    Rename
+                </button>
+            </form>
             <form className="inline-form" onSubmit={handleUpdate}>
-                <input value={nameEdit} onChange={(e) => setNameEdit(e.target.value)} required />
-                <input placeholder="Description" value={descEdit} onChange={(e) => setDescEdit(e.target.value)} />
+                <input aria-label="Description" placeholder="Description" value={descEdit} onChange={(e) => setDescEdit(e.target.value)} />
                 <button type="submit" className="btn btn-secondary">
-                    Save
+                    Save description
                 </button>
             </form>
 
@@ -1015,11 +1125,23 @@ function DocumentGroupDetail({ groupId, onChanged }: { groupId: string; onChange
         event.preventDefault()
         setError(null)
         try {
-            await updateDocumentGroup(groupId, { name: nameEdit, description: descEdit || undefined })
+            await updateDocumentGroup(groupId, { description: descEdit || undefined })
             refresh()
             onChanged()
         } catch (err) {
             setError(err instanceof ApiError ? String(err.detail) : 'Update failed')
+        }
+    }
+
+    async function handleRename(event: FormEvent) {
+        event.preventDefault()
+        setError(null)
+        try {
+            await updateDocumentGroup(groupId, { name: nameEdit.trim() })
+            refresh()
+            onChanged()
+        } catch (err) {
+            setError(err instanceof ApiError ? String(err.detail) : 'Rename failed')
         }
     }
 
@@ -1059,11 +1181,22 @@ function DocumentGroupDetail({ groupId, onChanged }: { groupId: string; onChange
             <h2>{group.name}</h2>
             {error && <p className="form-error">{error}</p>}
 
+            <form className="inline-form" onSubmit={handleRename}>
+                <input
+                    aria-label="Group name"
+                    placeholder="Group name"
+                    value={nameEdit}
+                    onChange={(e) => setNameEdit(e.target.value)}
+                    required
+                />
+                <button type="submit" className="btn btn-secondary" disabled={!nameEdit.trim() || nameEdit.trim() === group.name}>
+                    Rename
+                </button>
+            </form>
             <form className="inline-form" onSubmit={handleUpdate}>
-                <input value={nameEdit} onChange={(e) => setNameEdit(e.target.value)} required />
-                <input placeholder="Description" value={descEdit} onChange={(e) => setDescEdit(e.target.value)} />
+                <input aria-label="Description" placeholder="Description" value={descEdit} onChange={(e) => setDescEdit(e.target.value)} />
                 <button type="submit" className="btn btn-secondary">
-                    Save
+                    Save description
                 </button>
             </form>
 

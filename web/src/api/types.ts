@@ -10,6 +10,15 @@ export interface TokenResponse {
     access_token: string
     token_type: 'bearer'
     role: Role
+    /** Access-token lifetime in seconds. */
+    expires_in?: number
+}
+
+export interface UsageResponse {
+    spent_today_usd: number
+    spent_this_month_usd: number
+    daily_limit_usd: number
+    monthly_limit_usd: number
 }
 
 export interface MeResponse {
@@ -237,4 +246,10 @@ export interface AdminCostSummaryResponse {
     by_day: AdminCostByDay[]
     top_sessions: AdminTopSession[]
     top_traces: AdminTopTrace[]
+}
+
+export interface LlmKillSwitchResponse {
+    enabled: boolean
+    /** True when LLM_KILL_SWITCH=true is set in the server environment; the toggle cannot override it. */
+    forced_by_environment: boolean
 }

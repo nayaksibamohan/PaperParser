@@ -14,6 +14,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 
 trace_id_var: ContextVar[str | None] = ContextVar("trace_id", default=None)
+# Who the request is for. Bound together with the trace id so every OpenAI call
+# made while serving the request can be charged to that user's budget
+# (app.cost_tracking.record_cost -> app.cost_budget) without threading a user
+# parameter through every function between the endpoint and the model call.
+user_id_var: ContextVar[str | None] = ContextVar("user_id", default=None)
 
 
 def set_trace_id(trace_id: str) -> Token:
@@ -28,8 +33,23 @@ def get_trace_id() -> str | None:
     return trace_id_var.get()
 
 
+def get_user_id() -> str | None:
+    return user_id_var.get()
+
+
 @contextmanager
-def bind_trace_id(trace_id: str):
+def bind_user_id(user_id: str | None):
+    """Binds only the acting user (the ingestion worker knows the uploader but
+    has no use for a second trace id)."""
+    token = user_id_var.set(user_id)
+    try:
+        yield user_id
+    finally:
+        user_id_var.reset(token)
+
+
+@contextmanager
+def bind_trace_id(trace_id: str, user_id: str | None = None):
     """Context-manager form for wrapping a block of code with a bound
     trace_id. Safe ONLY when the wrapped block executes as a single,
     uninterrupted synchronous call - which holds for a normal FastAPI
@@ -49,13 +69,16 @@ def bind_trace_id(trace_id: str):
     called at the top of the generator AND as the first statement after every
     `yield` (loop bodies, exception handlers, post-loop code)."""
     token = set_trace_id(trace_id)
+    user_token = user_id_var.set(user_id) if user_id is not None else None
     try:
         yield trace_id
     finally:
+        if user_token is not None:
+            user_id_var.reset(user_token)
         reset_trace_id(token)
 
 
-def set_trace_id_for_segment(trace_id: str) -> None:
+def set_trace_id_for_segment(trace_id: str, user_id: str | None = None) -> None:
     """Re-establishes trace_id in the CURRENT execution context, with no
     token captured and nothing to reset. Use this instead of `bind_trace_id`
     inside a generator whose `yield` points are dispatched through
@@ -67,3 +90,5 @@ def set_trace_id_for_segment(trace_id: str) -> None:
     the top of the generator and again as the first statement after every
     `yield`, and every log line in between will carry trace_id correctly."""
     trace_id_var.set(trace_id)
+    if user_id is not None:
+        user_id_var.set(user_id)

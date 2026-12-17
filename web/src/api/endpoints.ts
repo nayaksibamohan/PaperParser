@@ -6,6 +6,7 @@ import type {
   DocumentGroupAssociationResponse,
   DocumentGroupResponse,
   DocumentResponse,
+  LlmKillSwitchResponse,
   MeResponse,
   OnboardingRequestResponse,
   Role,
@@ -14,6 +15,7 @@ import type {
   SessionResponse,
   StreamEvent,
   TokenResponse,
+  UsageResponse,
   UserGroupDetailResponse,
   UserGroupResponse,
   UserGroupSummary,
@@ -25,6 +27,20 @@ export function login(email: string, password: string): Promise<TokenResponse> {
 
 export function me(): Promise<MeResponse> {
   return apiGet('/auth/me')
+}
+
+/** Revokes this session server-side and clears the refresh cookie (204). */
+export function logout(): Promise<void> {
+  return apiSend('POST', '/auth/logout')
+}
+
+/** Signs out every device. */
+export function logoutAll(): Promise<void> {
+  return apiSend('POST', '/auth/logout-all')
+}
+
+export function usage(): Promise<UsageResponse> {
+  return apiGet('/auth/me/usage')
 }
 
 export function uploadDocument(file: File, documentGroupId: string): Promise<DocumentResponse> {
@@ -140,6 +156,14 @@ export function listAdminSessions(): Promise<SessionResponse[]> {
 
 export function getAdminCosts(): Promise<AdminCostSummaryResponse> {
   return apiGet('/admin/costs')
+}
+
+export function getLlmKillSwitch(): Promise<LlmKillSwitchResponse> {
+  return apiGet('/admin/llm-kill-switch')
+}
+
+export function setLlmKillSwitch(enabled: boolean): Promise<LlmKillSwitchResponse> {
+  return apiSend('PUT', '/admin/llm-kill-switch', { enabled })
 }
 
 // --- User groups ---

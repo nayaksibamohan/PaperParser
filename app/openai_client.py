@@ -24,6 +24,7 @@ from PIL import Image
 from app.config import settings
 from app.cost_tracking import record_cost
 from app.finetune_data import log_training_example
+from app import telemetry
 from app.logging_config import get_logger
 from app.metrics import (
     MODEL_FALLBACK_USED,
@@ -32,6 +33,7 @@ from app.metrics import (
     OPENAI_CALL_LATENCY,
     OPENAI_PROMPT_CACHED_TOKENS,
     OPENAI_PROMPT_TOKENS,
+    STREAM_TIME_TO_FIRST_TOKEN,
 )
 from app.prompts import (
     AGENT_SYSTEM_PROMPT,
@@ -113,6 +115,14 @@ GENERATION_SERVICE_ERROR_MESSAGE = (
 
 @lru_cache(maxsize=1)
 def get_openai_client() -> OpenAI:
+    if settings.stub_externals:
+        # Load-test mode (app.stubs): simulated latency, canned answers.
+        from app.http_metrics import STUB_EXTERNALS_ENABLED
+        from app.stubs import StubOpenAI
+
+        STUB_EXTERNALS_ENABLED.set(1)
+        logger.warning("stub_externals_enabled_openai_calls_are_simulated")
+        return StubOpenAI()
     return OpenAI(api_key=settings.openai_api_key, timeout=settings.openai_request_timeout_s)
 
 
@@ -174,10 +184,27 @@ def check_model_drift(call_type: str, response_model: str) -> None:
 
 
 def _timed_call(call_type: str, fn, *args, **kwargs):
+    """One span per model call, named after what the call is for
+    ("openai.generation", "openai.faithfulness_judge", ...) rather than the
+    HTTP request underneath it."""
+    with telemetry.span(
+        f"openai.{call_type}",
+        kind="client",
+        **{
+            "gen_ai.system": "openai",
+            "gen_ai.operation.name": call_type,
+            "gen_ai.request.model": kwargs.get("model"),
+        },
+    ):
+        return _timed_call_untraced(call_type, fn, *args, **kwargs)
+
+
+def _timed_call_untraced(call_type: str, fn, *args, **kwargs):
     start = time.monotonic()
     try:
         result = fn(*args, **kwargs)
         OPENAI_CALL_LATENCY.labels(call_type=call_type).observe(time.monotonic() - start)
+        telemetry.annotate_llm_result(result)
         response_model = getattr(result, "model", None)
         if response_model:
             # A stable requested model name (e.g. "gpt-4o-mini") can silently
@@ -258,24 +285,45 @@ def run_concurrently(fn, items: list, max_workers: int | None = None) -> list:
         return list(pool.map(lambda ctx_item: ctx_item[0].run(fn, ctx_item[1]), zip(contexts, items)))
 
 
+# Native output sizes of OpenAI's embedding models. The API's `dimensions`
+# parameter (text-embedding-3-* only) is sent only when an index version
+# wants something other than the model's native size.
+_NATIVE_EMBEDDING_DIMS = {
+    "text-embedding-3-small": 1536,
+    "text-embedding-3-large": 3072,
+    "text-embedding-ada-002": 1536,
+}
+
+
+def embedding_dimensions_param(model: str, dim: int | None) -> int | None:
+    """The `dimensions` argument to pass for `model` producing `dim`-wide
+    vectors, or None when the model's native size already is `dim` (or the
+    model doesn't support shortening)."""
+    if dim is None or not model.startswith("text-embedding-3"):
+        return None
+    return None if _NATIVE_EMBEDDING_DIMS.get(model) == dim else dim
+
+
 @openai_retry()
-def _create_embeddings_batch(texts: list[str]) -> list[list[float]]:
+def _create_embeddings_batch(texts: list[str], model: str | None = None, dimensions: int | None = None) -> list[list[float]]:
     client = get_openai_client()
-    response = _timed_call(
-        "embedding",
-        client.embeddings.create,
-        model=settings.openai_embedding_model,
-        input=texts,
-    )
+    kwargs = {"model": model or settings.openai_embedding_model, "input": texts}
+    if dimensions is not None:
+        kwargs["dimensions"] = dimensions
+    response = _timed_call("embedding", client.embeddings.create, **kwargs)
     return [item.embedding for item in response.data]
 
 
-def batch_embed_texts(texts: list[str]) -> list[list[float]]:
+def batch_embed_texts(texts: list[str], model: str | None = None, dimensions: int | None = None) -> list[list[float]]:
     """Embeds a list of chunk texts using batched OpenAI calls.
 
     The original implementation issued one embeddings.create call per chunk;
     batching cuts request count (and therefore both latency and per-request
     overhead cost) by up to `openai_embedding_batch_size`x.
+
+    `model`/`dimensions` default to the configured embedding model. They are
+    passed explicitly when working against a specific index version (a query
+    must be embedded with the model that built the index it searches).
     """
     if not texts:
         return []
@@ -283,7 +331,10 @@ def batch_embed_texts(texts: list[str]) -> list[list[float]]:
     embeddings = []
     for start in range(0, len(texts), batch_size):
         batch = texts[start : start + batch_size]
-        embeddings.extend(_create_embeddings_batch(batch))
+        if model is None and dimensions is None:
+            embeddings.extend(_create_embeddings_batch(batch))
+        else:
+            embeddings.extend(_create_embeddings_batch(batch, model=model, dimensions=dimensions))
     return embeddings
 
 
@@ -552,7 +603,7 @@ def generate_grounded_answer(question: str, context_blocks: list[str]) -> dict:
     }
 
 
-def generate_grounded_answer_stream(question: str, context_blocks: list[str]):
+def _generate_grounded_answer_stream(question: str, context_blocks: list[str]):
     """streaming counterpart to generate_grounded_answer, used by
     /ask/stream. Plain text, not JSON mode, since SSE deltas need raw text
     chunks as they arrive rather than one JSON blob assembled at the end -
@@ -641,6 +692,37 @@ def generate_grounded_answer_stream(question: str, context_blocks: list[str]):
         delta = _emit(chunk)
         if delta:
             yield delta
+
+
+def generate_grounded_answer_stream(question: str, context_blocks: list[str]):
+    """Traced/measured wrapper around the streaming generator.
+
+    Uses a *detached* span (see app.telemetry.start_detached_span): Starlette
+    runs each next() of a streamed response in a fresh copy of the context, so
+    a span made current here could not be reliably detached again. Records the
+    time to first token - the pause the user actually perceives - both on the
+    span and as a metric."""
+    handle = telemetry.start_detached_span(
+        "openai.generation_stream",
+        kind="client",
+        **{"gen_ai.system": "openai", "gen_ai.operation.name": "generation_stream"},
+    )
+    started = time.monotonic()
+    first_token_s = None
+    error = None
+    try:
+        for delta in _generate_grounded_answer_stream(question, context_blocks):
+            if first_token_s is None:
+                first_token_s = time.monotonic() - started
+                STREAM_TIME_TO_FIRST_TOKEN.observe(first_token_s)
+            yield delta
+    except GeneratorExit:
+        raise  # the client went away; not an error
+    except Exception as exc:
+        error = exc
+        raise
+    finally:
+        telemetry.end_span(handle, error, **{"time_to_first_token_s": first_token_s})
 
 
 def generate_sql_for_question(question: str, table_schemas: str) -> str:

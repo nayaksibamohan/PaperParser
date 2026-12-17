@@ -7,9 +7,21 @@ public self-registration route) - see scripts/create_admin.py for bootstrapping
 the first admin.
 """
 
+from functools import lru_cache
+
+from app import refresh_tokens
 from app.auth import hash_password, verify_password
 from app.db import get_session
 from app.models import User
+
+
+@lru_cache(maxsize=1)
+def _dummy_password_hash() -> str:
+    """A real bcrypt hash of nothing in particular, computed on first use. When
+    the email is unknown (or the account disabled) we still run one bcrypt
+    verification against it, so "no such user" does not answer measurably faster
+    than "wrong password" and cannot be used to discover which emails exist."""
+    return hash_password("not-a-real-password")
 
 
 def get_user_by_email(email: str) -> User | None:
@@ -54,13 +66,22 @@ def update_user(user_id: str, is_active: bool | None = None, role: str | None = 
         user = session.query(User).filter(User.id == user_id).one_or_none()
         if user is None:
             return None
+        deactivated = is_active is False and user.is_active
+        role_changed = role is not None and role != user.role
         if is_active is not None:
             user.is_active = is_active
         if role is not None:
             user.role = role
         session.flush()
         session.expunge(user)
-        return user
+    # After the change has committed. Existing sessions are ended - a disabled
+    # account must not keep working for up to a refresh-token lifetime, and a
+    # demoted admin's tokens still say "admin" until they expire.
+    if deactivated:
+        refresh_tokens.revoke_all_for_user(user_id, "user_deactivated")
+    elif role_changed:
+        refresh_tokens.revoke_all_for_user(user_id, "role_changed")
+    return user
 
 
 def authenticate_user(email: str, password: str) -> User | None:
@@ -71,6 +92,7 @@ def authenticate_user(email: str, password: str) -> User | None:
     """
     user = get_user_by_email(email)
     if user is None or not user.is_active:
+        verify_password(password, _dummy_password_hash())  # equalise timing; result unused
         return None
     if not verify_password(password, user.password_hash):
         return None

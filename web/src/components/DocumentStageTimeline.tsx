@@ -53,13 +53,25 @@ export function DocumentStageTimeline({
     setEvents([])
     setConnection('connecting')
 
-    let source: EventSource
-    try {
-      source = new EventSource(sseUrl(`/documents/${documentId}/events/stream`))
-    } catch {
-      setConnection('lost')
-      return
+    // sseUrl is async (it renews an expiring access token first), so the
+    // stream opens a moment later; `cancelled` covers unmount in between.
+    let cancelled = false
+    let source: EventSource | null = null
+
+    const open = async () => {
+      let url: string
+      try {
+        url = await sseUrl(`/documents/${documentId}/events/stream`)
+        if (cancelled) return
+        source = new EventSource(url)
+      } catch {
+        if (!cancelled) setConnection('lost')
+        return
+      }
+      attach(source)
     }
+
+    const attach = (source: EventSource) => {
 
     source.onopen = () => setConnection('open')
 
@@ -88,8 +100,14 @@ export function DocumentStageTimeline({
       source.close()
       setConnection((prev) => (prev === 'done' || prev === 'timed_out' ? prev : 'lost'))
     }
+    }
 
-    return () => source.close()
+    void open()
+
+    return () => {
+      cancelled = true
+      source?.close()
+    }
   }, [documentId, attempt])
 
   const reconnect = () => setAttempt((n) => n + 1)

@@ -11,7 +11,7 @@ alertable ratio (met/total) built from GOODPUT_REQUESTS' two label values.
 The target constants are starting points (see app.config.Settings'
 slo_*_target_s fields) - tune them against real traffic.
 """
-from prometheus_client import Counter, Histogram, start_http_server
+from prometheus_client import Counter, Gauge, Histogram, start_http_server
 
 from app.config import settings
 from app.logging_config import get_logger
@@ -143,3 +143,89 @@ def start_metrics_server(port: int) -> None:
     start_http_server(port)
     _server_started = True
     logger.info("metrics_server_started", extra={"port": port})
+
+# --- Vector index versions (app.index_registry / app.index_writer / app.reindex) ---
+INDEX_DUAL_WRITE_FAILURES = Counter(
+    "paperparser_index_dual_write_failures_total",
+    "Writes to a non-live index version (candidate/standby) that failed; app.reindex verify repairs them",
+    ["collection", "operation"],
+)
+INDEX_RESOLUTION_ERRORS = Counter(
+    "paperparser_index_resolution_errors_total",
+    "Failures resolving the live index; a previously resolved value was reused if one existed",
+)
+INDEX_SERVING_CHANGES = Counter(
+    "paperparser_index_serving_changes_total",
+    "Times this process observed the live physical collection change",
+)
+REINDEX_POINTS_COPIED = Counter(
+    "paperparser_reindex_points_copied_total", "Points written into a candidate index by backfill/repair", ["mode"]
+)
+
+
+# --- Reliable ingestion (app.sqs_heartbeat / app.dlq / app.outbox / app.reconcile) ---
+SQS_VISIBILITY_EXTENSIONS = Counter(
+    "paperparser_sqs_visibility_extensions_total",
+    "Heartbeat attempts to renew an in-flight SQS message's lease. result=ok|error|lost "
+    "(lost: SQS no longer recognises the receipt handle, i.e. another worker may have the message)",
+    ["result"],
+)
+SQS_LEASES_LOST = Counter(
+    "paperparser_sqs_leases_lost_total",
+    "Messages whose lease was lost while a worker was still processing them (possible duplicate processing)",
+)
+SQS_QUEUE_MESSAGES = Gauge(
+    "paperparser_sqs_queue_messages",
+    "Approximate SQS queue depth. queue=main|dlq, state=visible|in_flight|delayed",
+    ["queue", "state"],
+)
+DLQ_MESSAGES_REPLAYED = Counter(
+    "paperparser_dlq_messages_replayed_total", "Dead-letter messages moved back to the main queue"
+)
+DLQ_MESSAGES_PURGED = Counter(
+    "paperparser_dlq_messages_purged_total", "Dead-letter messages deleted without being replayed"
+)
+OUTBOX_ENTRIES = Gauge(
+    "paperparser_outbox_entries", "Cleanup outbox rows by status (pending|dead)", ["status"]
+)
+OUTBOX_OLDEST_PENDING_SECONDS = Gauge(
+    "paperparser_outbox_oldest_pending_seconds", "Age of the oldest cleanup still waiting to be applied"
+)
+OUTBOX_PROCESSED = Counter(
+    "paperparser_outbox_processed_total",
+    "Cleanup outbox attempts. action=<what>, result=done|retry|dead|skipped",
+    ["action", "result"],
+)
+RECONCILE_FINDINGS = Gauge(
+    "paperparser_reconcile_findings",
+    "Inconsistencies found by the last reconciliation run, by kind (0 means that check is clean)",
+    ["kind"],
+)
+RECONCILE_RUNS = Counter(
+    "paperparser_reconcile_runs_total", "Reconciliation runs. result=ok|error|skipped", ["result"]
+)
+RECONCILE_LAST_SUCCESS_TIMESTAMP = Gauge(
+    "paperparser_reconcile_last_success_timestamp_seconds", "Unix time of the last completed reconciliation run"
+)
+
+
+# --- Ingestion stages, queue wait, streaming (Phase 5: observability) ---
+INGESTION_STAGE_LATENCY = Histogram(
+    "paperparser_ingestion_stage_latency_seconds",
+    "Time spent in each stage of ingesting one paper "
+    "(fetch|parse|tables|dedup|chunk|relations|embed|index|finalize|eval_synthesis)",
+    ["stage"],
+    # Parsing a long PDF can take many minutes; the default buckets stop at 10 s.
+    buckets=(0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200),
+)
+INGESTION_QUEUE_WAIT = Histogram(
+    "paperparser_ingestion_queue_wait_seconds",
+    "Time between the S3 upload event and a worker starting on it (queue wait + retries). "
+    "Rising means workers are not keeping up",
+    buckets=(1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200),
+)
+STREAM_TIME_TO_FIRST_TOKEN = Histogram(
+    "paperparser_stream_time_to_first_token_seconds",
+    "/ask/stream: time from asking the model to receiving its first token (what the user perceives as 'thinking')",
+    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 8, 15),
+)

@@ -29,12 +29,13 @@ ask "how much did THIS call/question/session cost."
 """
 from contextvars import ContextVar
 
+from app import cost_budget
 from app.db import get_session
 from app.logging_config import get_logger
 from app.metrics import OPENAI_COST_UNKNOWN_MODEL, OPENAI_COST_USD
 from app.models import CallCost
 from app.session_context import get_session_id
-from app.trace_context import get_trace_id
+from app.trace_context import get_trace_id, get_user_id
 
 logger = get_logger(__name__)
 
@@ -75,6 +76,7 @@ def _persist_call_cost(call_type: str, model: str, prompt_tokens: int, completio
                 CallCost(
                     trace_id=trace_id,
                     session_id=get_session_id(),
+                    user_id=get_user_id(),
                     call_type=call_type,
                     model=model,
                     prompt_tokens=prompt_tokens,
@@ -112,6 +114,9 @@ def record_cost(call_type: str, model: str, prompt_tokens: int, completion_token
     cost = (prompt_tokens / 1000.0) * input_price + (completion_tokens / 1000.0) * output_price
     OPENAI_COST_USD.labels(call_type=call_type, model=model).inc(cost)
     _persist_call_cost(call_type, model, prompt_tokens, completion_tokens, cost)
+    # After the row is saved (Postgres is the source of truth for budgets); this
+    # only keeps the Redis running totals in step. Never raises.
+    cost_budget.add_spend(get_user_id(), cost)
 
     bucket = _request_cost_var.get()
     if bucket is not None:

@@ -1,7 +1,7 @@
 """Lightweight knowledge-graph layer: relationships between a paper and the
 methods, datasets, tools, models, or metrics it uses/evaluates/compares/
 extends/cites (app.openai_client.extract_relations_from_chunk), stored in
-DuckDB alongside the extracted-tables store (app.tables) and queried via
+the Postgres `kg_edges` table (app.models.KnowledgeGraphEdge) and queried via
 app.agent's query_graph tool.
 
 This exists because of a known blind spot of plain vector RAG: a question like "which papers use method X" is poorly answered by
@@ -15,24 +15,25 @@ recurring need; a heavier graph engine can replace this later if multi-hop
 queries (e.g. "papers that use a method used by paper Y") become a real
 requirement.
 
-Connection pattern mirrors app.tables exactly: DuckDB uses an exclusive
-file lock for writers, so every function here opens a connection, does its
-work, and closes it immediately, rather than holding one open.
+Indexing: the entity lookup is a case-insensitive substring match
+(ILIKE '%entity%'), which a plain btree index can't serve. It is backed by
+a pg_trgm GIN index on target_entity (ix_kg_edges_target_entity_trgm),
+created by scripts/postgres_paper_stores.sql together with the pg_trgm
+extension. It lives only in that script, not on the model, because
+create_all would fail on a database without pg_trgm installed.
 """
 
-import os
-import uuid
 from dataclasses import dataclass
 
-import duckdb
+from sqlalchemy import delete, insert, select
 
 from app.config import settings
+from app.db import get_session
 from app.logging_config import get_logger
+from app.models import KnowledgeGraphEdge
 from app.openai_client import extract_relations_from_chunk, parse_graph_query
 
 logger = get_logger(__name__)
-
-_CATALOG_TABLE = "_paperparser_kg_edges"
 
 
 @dataclass
@@ -50,12 +51,8 @@ class GraphAnswer:
     matches: list[GraphMatch]
 
 
-def _ensure_catalog(con) -> None:
-    con.execute(
-        f"CREATE TABLE IF NOT EXISTS {_CATALOG_TABLE} ("
-        "id VARCHAR PRIMARY KEY, filename VARCHAR, paper_title VARCHAR, relation VARCHAR, "
-        "target_entity VARCHAR, target_entity_type VARCHAR, page_number INTEGER)"
-    )
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def extract_relations_for_paper(parents) -> list[dict]:
@@ -64,7 +61,7 @@ def extract_relations_for_paper(parents) -> list[dict]:
     and flattens the results, stamping each extracted relation with the
     page_number of the parent chunk it came from. Called once per ingested
     paper (worker.py), kept separate from register_relations_for_paper so
-    extraction (LLM calls, no DB lock needed) and registration (DuckDB
+    extraction (LLM calls, no DB lock needed) and registration (Postgres
     write) can be sequenced independently, the same separation app.tables
     draws between parsing and registering tables.
     """
@@ -79,43 +76,33 @@ def extract_relations_for_paper(parents) -> list[dict]:
 
 
 def register_relations_for_paper(filename: str, paper_title: str, relations: list[dict]) -> None:
-    """Replaces this filename's rows wholesale (delete-then-insert, same
-    idempotency shape as app.qdrant_store.delete_points_for_file) so
-    reprocessing the same object_key never accumulates duplicate edges."""
-    os.makedirs(os.path.dirname(settings.duckdb_path) or ".", exist_ok=True)
-    con = duckdb.connect(settings.duckdb_path)
-    try:
-        _ensure_catalog(con)
-        con.execute(f"DELETE FROM {_CATALOG_TABLE} WHERE filename = ?", [filename])
-        for relation in relations:
-            con.execute(
-                f"INSERT INTO {_CATALOG_TABLE} VALUES (?, ?, ?, ?, ?, ?, ?)",
+    """Replaces this filename's edges wholesale in one transaction
+    (delete-then-insert, same idempotency shape as
+    app.qdrant_store.delete_points_for_file) so reprocessing the same
+    object_key never accumulates duplicate edges."""
+    with get_session() as session:
+        session.execute(delete(KnowledgeGraphEdge).where(KnowledgeGraphEdge.filename == filename))
+        if relations:
+            session.execute(
+                insert(KnowledgeGraphEdge),
                 [
-                    str(uuid.uuid4()),
-                    filename,
-                    paper_title,
-                    relation["relation"],
-                    relation["target_entity"],
-                    relation["target_entity_type"],
-                    relation.get("page_number"),
+                    {
+                        "filename": filename,
+                        "paper_title": paper_title,
+                        "relation": relation["relation"],
+                        "target_entity": relation["target_entity"],
+                        "target_entity_type": relation.get("target_entity_type"),
+                        "page_number": relation.get("page_number"),
+                    }
+                    for relation in relations
                 ],
             )
-        logger.info(
-            "graph_relations_registered", extra={"paper_filename": filename, "relation_count": len(relations)}
-        )
-    finally:
-        con.close()
+    logger.info("graph_relations_registered", extra={"paper_filename": filename, "relation_count": len(relations)})
 
 
 def delete_graph_for_paper(filename: str) -> None:
-    if not os.path.exists(settings.duckdb_path):
-        return
-    con = duckdb.connect(settings.duckdb_path)
-    try:
-        _ensure_catalog(con)
-        con.execute(f"DELETE FROM {_CATALOG_TABLE} WHERE filename = ?", [filename])
-    finally:
-        con.close()
+    with get_session() as session:
+        session.execute(delete(KnowledgeGraphEdge).where(KnowledgeGraphEdge.filename == filename))
 
 
 def query_graph(question: str, filenames: list[str] | None = None) -> GraphAnswer | None:
@@ -125,8 +112,11 @@ def query_graph(question: str, filenames: list[str] | None = None) -> GraphAnswe
     nothing matches - mirroring app.tables.answer_from_tables's "None means
     not applicable" contract, so app.agent's tool dispatch can treat both
     the tables and graph tools identically.
+
+    filenames=None means no filter; an EMPTY list is an empty resolved
+    scope and always yields None (ACCESS_CONTROL_DESIGN.md sec.4).
     """
-    if not os.path.exists(settings.duckdb_path):
+    if filenames is not None and len(filenames) == 0:
         return None
 
     parsed = parse_graph_query(question)
@@ -135,26 +125,24 @@ def query_graph(question: str, filenames: list[str] | None = None) -> GraphAnswe
         return None
     relation = parsed.get("relation")
 
-    con = duckdb.connect(settings.duckdb_path, read_only=True, config={"enable_external_access": False})
-    try:
-        sql = (
-            f"SELECT DISTINCT filename, paper_title, page_number, relation FROM {_CATALOG_TABLE} "
-            "WHERE lower(target_entity) LIKE '%' || lower(?) || '%'"
+    stmt = (
+        select(
+            KnowledgeGraphEdge.filename,
+            KnowledgeGraphEdge.paper_title,
+            KnowledgeGraphEdge.page_number,
+            KnowledgeGraphEdge.relation,
         )
-        params: list = [target_entity]
-        if relation:
-            sql += " AND relation = ?"
-            params.append(relation)
-        if filenames:
-            placeholders = ", ".join("?" for _ in filenames)
-            sql += f" AND filename IN ({placeholders})"
-            params.extend(filenames)
+        .distinct()
+        .where(KnowledgeGraphEdge.target_entity.ilike(f"%{_escape_like(target_entity)}%", escape="\\"))
+        .order_by(KnowledgeGraphEdge.filename, KnowledgeGraphEdge.page_number, KnowledgeGraphEdge.relation)
+    )
+    if relation:
+        stmt = stmt.where(KnowledgeGraphEdge.relation == relation)
+    if filenames is not None:
+        stmt = stmt.where(KnowledgeGraphEdge.filename.in_(filenames))
 
-        rows = con.execute(sql, params).fetchall()
-    except duckdb.CatalogException:
-        return None
-    finally:
-        con.close()
+    with get_session() as session:
+        rows = session.execute(stmt).all()
 
     if not rows:
         return None

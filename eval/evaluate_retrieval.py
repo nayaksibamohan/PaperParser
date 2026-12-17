@@ -11,7 +11,7 @@ hand-labeling individual chunk IDs, and page-level attribution is exactly
 what app/pdf_pipeline.py now tracks.
 
 Usage:
-    python eval/evaluate_retrieval.py [--dataset eval/eval_dataset.json] [--rerank]
+    python eval/evaluate_retrieval.py [--dataset eval/eval_dataset.json] [--rerank] [--collection NAME]
 
 Grow eval_dataset.json as more papers are ingested - the four seed queries
 here only cover sample.pdf and are meant as a template, not full coverage.
@@ -39,8 +39,13 @@ def _load_rubric() -> dict:
     return json.loads(RUBRIC_PATH.read_text(encoding="utf-8"))
 
 
-def evaluate_query(client, entry: dict, use_rerank: bool, top_k: int) -> dict:
-    chunks = hybrid_search(client, settings.qdrant_collection, entry["query"], filenames=[entry["filename"]])
+def evaluate_query(client, entry: dict, use_rerank: bool, top_k: int, collection: str | None = None) -> dict:
+    """`collection` defaults to the live index (the alias). Pass a specific
+    physical collection to score a candidate index before it goes live - it
+    is queried with its own embedding models (app.index_registry)."""
+    chunks = hybrid_search(
+        client, collection or settings.qdrant_collection, entry["query"], filenames=[entry["filename"]]
+    )
     if use_rerank:
         chunks = rerank_fn(entry["query"], chunks, top_k=top_k)
     else:
@@ -80,6 +85,11 @@ def main() -> None:
     parser.add_argument("--rerank", action="store_true", help="Apply the cross-encoder reranker before scoring")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument(
+        "--collection",
+        default=None,
+        help="Score this specific collection instead of the live index (e.g. a candidate: research_papers__v2)",
+    )
+    parser.add_argument(
         "--min-precision",
         type=float,
         default=default_min_precision,
@@ -96,7 +106,7 @@ def main() -> None:
     dataset = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
     client = get_qdrant_client()
 
-    results = [evaluate_query(client, entry, args.rerank, args.top_k) for entry in dataset]
+    results = [evaluate_query(client, entry, args.rerank, args.top_k, args.collection) for entry in dataset]
 
     for r in results:
         print(f"Query: {r['query']}")
