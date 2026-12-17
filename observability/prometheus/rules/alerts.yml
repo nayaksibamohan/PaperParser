@@ -1,0 +1,225 @@
+# Alert rules. Each alert answers "what should a human do?" - see the
+# runbook_url annotations (docs/runbooks/observability.md) - and the targets
+# they enforce are defined in docs/slo.md.
+#
+# Two kinds of thresholds:
+#   * Latency alerts are written against the *goodput ratio* (requests that met
+#     their endpoint's target / all requests), so they follow SLO_*_TARGET_S in
+#     app/config.py automatically instead of repeating those numbers here.
+#   * Availability alerts use multi-window burn rates (Google SRE workbook): a
+#     99% objective leaves a 1% error budget, and the alert fires when that
+#     budget is being spent N times faster than sustainable - in BOTH a long
+#     window (is it real?) and a short one (is it still happening?).
+groups:
+  - name: paperparser-availability
+    rules:
+      - alert: TargetDown
+        expr: up{job=~"paperparser-.*|qdrant"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.job }} ({{ $labels.instance }}) is not reachable by Prometheus"
+          description: "Prometheus has failed to scrape {{ $labels.job }} on {{ $labels.instance }} for 2 minutes."
+          runbook_url: "docs/runbooks/observability.md#targetdown"
+
+      # 14.4x burn: 2% of a 30-day budget gone in 1 hour -> page.
+      - alert: ErrorBudgetBurnFast
+        expr: |
+          paperparser:http_error_ratio:rate1h > (14.4 * 0.01)
+          and paperparser:http_error_ratio:rate5m > (14.4 * 0.01)
+          and sum(increase(paperparser_http_requests_total[1h])) > 20
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "API is returning 5xx at >14% - the 99% availability budget is burning 14x too fast"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5 minutes (1h window agrees)."
+          runbook_url: "docs/runbooks/observability.md#errorbudgetburn"
+
+      # 6x burn: 5% of the budget gone in 6 hours -> ticket.
+      - alert: ErrorBudgetBurnSlow
+        expr: |
+          paperparser:http_error_ratio:rate6h > (6 * 0.01)
+          and paperparser:http_error_ratio:rate30m > (6 * 0.01)
+          and sum(increase(paperparser_http_requests_total[6h])) > 50
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "API 5xx ratio is steadily above 6% - slow burn of the availability budget"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 30 minutes (6h window agrees)."
+          runbook_url: "docs/runbooks/observability.md#errorbudgetburn"
+
+  - name: paperparser-latency
+    rules:
+      - alert: LatencySLOBreach
+        expr: |
+          paperparser:slo_goodput_ratio:rate30m < 0.95
+          and on (endpoint) paperparser:slo_requests:rate30m > 0.01
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.endpoint }}: fewer than 95% of requests are meeting their latency target"
+          description: "Only {{ $value | humanizePercentage }} of {{ $labels.endpoint }} requests finished within target over 30 minutes."
+          runbook_url: "docs/runbooks/observability.md#latencyslobreach"
+
+      - alert: LatencySLOBreachSevere
+        expr: |
+          paperparser:slo_goodput_ratio:rate5m < 0.5
+          and on (endpoint) paperparser:slo_requests:rate30m > 0.01
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.endpoint }}: half of all requests are missing their latency target"
+          description: "Goodput for {{ $labels.endpoint }} is {{ $value | humanizePercentage }} over 5 minutes."
+          runbook_url: "docs/runbooks/observability.md#latencyslobreach"
+
+      # Latency that climbs while CPU stays low is usually a full thread pool:
+      # blocking endpoints queue before their handler even starts.
+      - alert: ThreadpoolSaturated
+        expr: paperparser_threadpool_borrowed_tokens / paperparser_threadpool_total_tokens >= 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: request thread pool is >90% busy"
+          description: "New requests wait for a free thread before running. Scale out the API or move the endpoint to async."
+          runbook_url: "docs/runbooks/observability.md#threadpoolsaturated"
+
+      - alert: DatabasePoolNearLimit
+        expr: paperparser_db_pool_checked_out / paperparser_db_pool_capacity > 0.9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }}: >90% of Postgres connections are in use"
+          description: "Requests will start waiting for a connection (and then time out). Check for slow queries or raise the pool size."
+          runbook_url: "docs/runbooks/observability.md#databasepoolnearlimit"
+
+  - name: paperparser-ingestion
+    rules:
+      - alert: DeadLetterQueueNotEmpty
+        expr: max(paperparser_sqs_queue_messages{queue="dlq", state="visible"}) > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value }} paper(s) failed every attempt and are in the dead-letter queue"
+          description: "These papers will not be indexed until someone looks. Inspect and replay with `python -m app.dlq` (see docs/runbooks/ingestion-reliability.md)."
+          runbook_url: "docs/runbooks/observability.md#deadletterqueuenotempty"
+
+      - alert: IngestionBacklogStalled
+        expr: |
+          max(paperparser_sqs_queue_messages{queue="main", state="visible"}) > 0
+          and sum(increase(paperparser_papers_processed_total[15m])) == 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Papers are waiting in the queue but none has been processed for 15 minutes"
+          description: "Workers are down, stuck on one very long paper, or failing before they record a result."
+          runbook_url: "docs/runbooks/observability.md#ingestionbacklogstalled"
+
+      # Freshness SLO: 95% of uploads start processing within 15 minutes.
+      - alert: IngestionQueueWaitHigh
+        expr: paperparser:ingestion_queue_wait_seconds:p95_rate10m > 900
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Uploads wait more than 15 minutes (p95) before a worker starts on them"
+          description: "p95 queue wait is {{ $value | humanizeDuration }}. Add workers (`docker compose up --scale worker=N`)."
+          runbook_url: "docs/runbooks/observability.md#ingestionqueuewaithigh"
+
+      - alert: IngestionFailureRatioHigh
+        expr: |
+          paperparser:ingestion_failure_ratio:rate30m > 0.2
+          and sum(increase(paperparser_papers_processed_total[30m])) >= 3
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 20% of ingestion attempts are failing"
+          description: "{{ $value | humanizePercentage }} of attempts failed over 30 minutes. Look at traces for ingest.document spans with errors."
+          runbook_url: "docs/runbooks/observability.md#ingestionfailureratiohigh"
+
+      - alert: SqsLeaseLost
+        expr: increase(paperparser_sqs_leases_lost_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "A worker lost its lease on a message while still processing it"
+          description: "Another worker may have started the same paper (duplicate work; the pipeline is idempotent, so it is wasteful rather than harmful)."
+          runbook_url: "docs/runbooks/observability.md#sqsleaselost"
+
+  - name: paperparser-consistency
+    rules:
+      - alert: OutboxBacklog
+        expr: max(paperparser_outbox_oldest_pending_seconds) > 900
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "A cleanup owed after a delete has been pending for over 15 minutes"
+          description: "Deleted papers may still be searchable. Oldest pending entry: {{ $value | humanizeDuration }}."
+          runbook_url: "docs/runbooks/observability.md#outboxbacklog"
+
+      - alert: OutboxDeadEntries
+        expr: max(paperparser_outbox_entries{status="dead"}) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Cleanup entries exhausted their retries"
+          description: "{{ $value }} cleanup(s) will never be applied automatically - see docs/runbooks/ingestion-reliability.md."
+          runbook_url: "docs/runbooks/observability.md#outboxdeadentries"
+
+      - alert: ReconcileFindings
+        expr: max(paperparser_reconcile_findings) > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "The cross-store consistency check found inconsistencies ({{ $labels.kind }})"
+          description: "Postgres, Qdrant and S3 disagree. Run `python -m app.reconcile` for the details."
+          runbook_url: "docs/runbooks/observability.md#reconcilefindings"
+
+      # RECONCILE_INTERVAL_S defaults to 1h; alert after 2.5 missed runs.
+      - alert: ReconcileNotRunning
+        expr: time() - max(paperparser_reconcile_last_success_timestamp_seconds) > 9000
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "The consistency check has not completed for over 2.5 hours"
+          description: "Adjust this threshold if RECONCILE_INTERVAL_S is not the default 3600."
+          runbook_url: "docs/runbooks/observability.md#reconcilenotrunning"
+
+  - name: paperparser-llm
+    rules:
+      # Budget: USD 5 per hour of OpenAI spend (tune to your own).
+      - alert: OpenAICostBudgetExceeded
+        expr: paperparser:openai_cost_usd:increase1h > 5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "OpenAI spend is ${{ $value | printf \"%.2f\" }} over the last hour (budget: $5)"
+          description: "Check the RAG dashboard for which call type or model is driving it (a runaway agent loop, or an ingestion burst)."
+          runbook_url: "docs/runbooks/observability.md#openaicostbudgetexceeded"
+
+      - alert: OpenAIErrorRateHigh
+        expr: |
+          sum(rate(paperparser_openai_call_errors_total[10m])) / sum(rate(paperparser_openai_call_latency_seconds_count[10m])) > 0.1
+          and sum(increase(paperparser_openai_call_latency_seconds_count[10m])) > 10
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 10% of OpenAI calls are failing"
+          description: "{{ $value | humanizePercentage }} of calls failed after retries. Check provider status, API key, rate limits."
+          runbook_url: "docs/runbooks/observability.md#openaierrorratehigh"
+
+      - alert: FaithfulnessFailuresHigh
+        expr: |
+          paperparser:faithfulness_failed_ratio:rate1h > 0.1
+          and sum(increase(paperparser_faithfulness_judgments_total[1h])) >= 20
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "The faithfulness judge is rejecting more than 10% of answers"
+          description: "Retrieval quality or a prompt/model change may have regressed. Run the eval suite (eval/run_eval.py)."
+          runbook_url: "docs/runbooks/observability.md#faithfulnessfailureshigh"
+
+      - alert: ModelVersionDrift
+        expr: increase(paperparser_model_version_drift_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "OpenAI served a different model version than EXPECTED_OPENAI_MODEL_VERSION"
+          description: "Answer quality can shift silently with the model version. Re-run the eval suite."
+          runbook_url: "docs/runbooks/observability.md#modelversiondrift"

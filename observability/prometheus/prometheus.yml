@@ -1,0 +1,50 @@
+# Prometheus for the PaperParser compose stack.
+#
+# api and worker are discovered through Docker's DNS (dns_sd_configs, type A)
+# instead of a fixed host:port: `docker compose up --scale worker=3` makes the
+# name "worker" resolve to three container IPs, and each becomes its own
+# series (label `instance`). A static target would scrape only one of them.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    system: paperparser
+
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: paperparser-api
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["api"]
+        type: A
+        port: 8000
+        refresh_interval: 15s
+
+  - job_name: paperparser-worker
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9100 # METRICS_PORT; the worker serves /metrics from a background thread
+        refresh_interval: 15s
+
+  # The vector database: request rates/latency, memory, segment counts.
+  - job_name: qdrant
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["qdrant:6333"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

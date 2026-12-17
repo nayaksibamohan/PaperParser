@@ -1,0 +1,32 @@
+# Alertmanager: groups, de-duplicates and routes the alerts Prometheus fires.
+#
+# Out of the box nothing is *sent* anywhere - alerts are visible in the
+# Alertmanager UI (http://localhost:9093), in Prometheus (/alerts) and on the
+# Grafana dashboards. To get notified, uncomment the Slack receiver below (or
+# add email / PagerDuty / any webhook) and point `route.receiver` at it.
+route:
+  receiver: default
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: default
+      repeat_interval: 1h
+
+receivers:
+  - name: default
+  # - name: slack
+  #   slack_configs:
+  #     - api_url: https://hooks.slack.com/services/XXX/YYY/ZZZ   # keep real URLs out of git
+  #       channel: "#paperparser-alerts"
+  #       send_resolved: true
+  #       title: "[{{ .Status | toUpper }}] {{ .CommonLabels.alertname }}"
+  #       text: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ .Annotations.description }}\n{{ end }}"
+
+# A critical alert hides the less specific warning for the same alert name.
+inhibit_rules:
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: [alertname]

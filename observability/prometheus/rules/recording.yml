@@ -1,0 +1,56 @@
+# Pre-computed series: dashboards and alerts read these instead of re-running
+# expensive histogram_quantile / ratio queries over long windows. Naming:
+# level:metric:operations (Prometheus convention).
+groups:
+  - name: paperparser-http
+    interval: 30s
+    rules:
+      - record: paperparser:http_requests:rate5m
+        expr: sum by (route) (rate(paperparser_http_requests_total[5m]))
+
+      # Share of requests answered with 5xx, over the windows the burn-rate
+      # alerts in alerts.yml need (see docs/slo.md).
+      - record: paperparser:http_error_ratio:rate5m
+        expr: sum(rate(paperparser_http_requests_total{status=~"5.."}[5m])) / sum(rate(paperparser_http_requests_total[5m]))
+      - record: paperparser:http_error_ratio:rate30m
+        expr: sum(rate(paperparser_http_requests_total{status=~"5.."}[30m])) / sum(rate(paperparser_http_requests_total[30m]))
+      - record: paperparser:http_error_ratio:rate1h
+        expr: sum(rate(paperparser_http_requests_total{status=~"5.."}[1h])) / sum(rate(paperparser_http_requests_total[1h]))
+      - record: paperparser:http_error_ratio:rate6h
+        expr: sum(rate(paperparser_http_requests_total{status=~"5.."}[6h])) / sum(rate(paperparser_http_requests_total[6h]))
+
+      - record: paperparser:http_latency_seconds:p95_rate5m
+        expr: histogram_quantile(0.95, sum by (le, route) (rate(paperparser_http_request_duration_seconds_bucket[5m])))
+
+  - name: paperparser-slo
+    interval: 30s
+    rules:
+      # Share of requests that finished within their endpoint's latency target
+      # (SLO_*_TARGET_S in app/config.py) - the "goodput" ratio.
+      - record: paperparser:slo_goodput_ratio:rate5m
+        expr: sum by (endpoint) (rate(paperparser_goodput_requests_total{met_slo="true"}[5m])) / sum by (endpoint) (rate(paperparser_goodput_requests_total[5m]))
+      - record: paperparser:slo_goodput_ratio:rate30m
+        expr: sum by (endpoint) (rate(paperparser_goodput_requests_total{met_slo="true"}[30m])) / sum by (endpoint) (rate(paperparser_goodput_requests_total[30m]))
+      - record: paperparser:slo_requests:rate30m
+        expr: sum by (endpoint) (rate(paperparser_goodput_requests_total[30m]))
+
+      - record: paperparser:query_latency_seconds:p95_rate10m
+        expr: histogram_quantile(0.95, sum by (le, endpoint) (rate(paperparser_query_latency_seconds_bucket[10m])))
+
+  - name: paperparser-rag
+    interval: 30s
+    rules:
+      - record: paperparser:cache_hit_ratio:rate10m
+        expr: sum(rate(paperparser_cache_hits_total[10m])) / (sum(rate(paperparser_cache_hits_total[10m])) + sum(rate(paperparser_cache_misses_total[10m])))
+      - record: paperparser:openai_cost_usd:increase1h
+        expr: sum(increase(paperparser_openai_cost_usd_total[1h]))
+      - record: paperparser:faithfulness_failed_ratio:rate1h
+        expr: sum(rate(paperparser_faithfulness_judgments_total{verdict="no"}[1h])) / sum(rate(paperparser_faithfulness_judgments_total[1h]))
+
+  - name: paperparser-ingestion
+    interval: 30s
+    rules:
+      - record: paperparser:ingestion_queue_wait_seconds:p95_rate10m
+        expr: histogram_quantile(0.95, sum by (le) (rate(paperparser_ingestion_queue_wait_seconds_bucket[10m])))
+      - record: paperparser:ingestion_failure_ratio:rate30m
+        expr: sum(rate(paperparser_papers_processed_total{status="failure"}[30m])) / sum(rate(paperparser_papers_processed_total[30m]))

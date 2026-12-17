@@ -1,0 +1,12 @@
+# Overlay for load tests:  docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d
+# The LLM and embeddings are replaced by app/stubs.py (simulated latency, no network, no cost),
+# so what you measure is PaperParser itself: FastAPI, Postgres, Qdrant, reranker, cache.
+services:
+  api:
+    environment:
+      - STUB_EXTERNALS=true
+      - RELEVANCE_SCORE_THRESHOLD=0.0   # stub embeddings are hash-based, so real relevance scores are meaningless
+      - API_RATE_LIMIT_PER_MINUTE=0     # 0 = disabled; otherwise the limiter, not the app, saturates first
+  worker:
+    environment:
+      - STUB_EXTERNALS=true
