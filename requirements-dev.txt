@@ -1,0 +1,7 @@
+# Test-only dependencies: pip install -r requirements-dev.txt
+-r requirements.txt
+pytest
+httpx
+# In-memory Redis for tests/test_redis_*.py; [lua] is needed because the rate
+# limiter runs a Lua script.
+fakeredis[lua]

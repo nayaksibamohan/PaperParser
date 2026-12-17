@@ -11,7 +11,7 @@ langchain-text-splitters
 tiktoken
 
 openai>=1.40
-qdrant-client>=1.9
+qdrant-client>=1.11
 fastembed
 
 fastapi
@@ -24,15 +24,34 @@ sqlalchemy
 psycopg2-binary
 bcrypt
 pyjwt
+# Upload validation (app.upload_validation): opens each uploaded PDF to check it
+# is readable, unencrypted and within MAX_PDF_PAGES. Pure Python; the lower bound
+# is the first line with the fixes for crafted-PDF infinite loops / memory blowups.
+pypdf>=5.1,<8
 
-sentence-transformers
-duckdb
-datasketch
+# Pinned: the reranker's int8 quantization was verified against this version
+# with transformers==4.45.2 (an unpinned install silently changes the API).
+sentence-transformers==5.7.0
+# Pinned to one major version: MinHash values from different majors aren't
+# comparable, and stored signatures must match newly computed ones.
+datasketch>=2.0,<3
 langdetect
 
 tenacity
 prometheus-client
+
+# Tracing (app.telemetry). Pinned together: the instrumentation packages
+# (0.xxbN) must match the API/SDK minor version. All optional at runtime -
+# the app runs without them (tracing just stays off).
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-http==1.46.1
+opentelemetry-instrumentation-fastapi==0.67b1
+opentelemetry-instrumentation-sqlalchemy==0.67b1
+opentelemetry-instrumentation-httpx==0.67b1
+opentelemetry-instrumentation-botocore==0.67b1
 python-dotenv
 boto3
 
 debugpy
+redis>=5.0

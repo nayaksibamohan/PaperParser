@@ -1,5 +1,6 @@
 # Secrets (commit env.example instead)
 .env
+secrets/
 
 # Local service data (LocalStack, Qdrant, Postgres/DuckDB files)
 localstack_data/
@@ -29,3 +30,48 @@ htmlcov/
 
 # macOS clipping files
 *.textClipping
+
+# Local backups and source archives (can hold copies of secrets)
+_backup_*/
+
+# Archives and source tarballs
+*.tgz
+*.tar
+*.tar.gz
+*.7z
+*.rar
+
+# Env files: keep env.example, ignore every other variant
+.env.*
+!env.example
+web/.env.local
+web/.env.*.local
+
+# Keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+
+# Local databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.duckdb
+
+# Generated results and reports
+loadtest/results/
+eval/eval_history.jsonl
+
+# Build and packaging output
+build/
+dist/
+*.egg-info/
+.coverage.*
+coverage.xml
+
+# OS junk
+Thumbs.db

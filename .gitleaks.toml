@@ -1,0 +1,12 @@
+title = "PaperParser gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documentation placeholders and test fixtures"
+paths = [
+  '''env\.example$''',
+  '''docs/.*\.md$''',
+  '''tests/.*''',
+]

@@ -13,9 +13,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Shares requirements.txt with the worker so the query-time reranker/sparse
 # embedding libraries stay version-aligned with what indexed the data. If
 # image size becomes a concern, split out a requirements-api.txt containing
-# just: openai, qdrant-client, fastembed, sentence-transformers, duckdb,
-# fastapi, uvicorn, tenacity, prometheus-client, python-dotenv (i.e. drop
-# marker-pdf/torchvision/transformers, which the API never imports).
+# just: openai, qdrant-client, fastembed, sentence-transformers, sqlalchemy,
+# psycopg2-binary, bcrypt, pyjwt, boto3, fastapi, uvicorn, pydantic,
+# email-validator, python-multipart, pillow, tenacity, prometheus-client,
+# python-dotenv (i.e. drop marker-pdf, langchain-text-splitters, langdetect
+# and datasketch, which only the worker imports).
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
@@ -24,4 +26,4 @@ COPY api.py .
 
 EXPOSE 8000
 
-CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "30"]
