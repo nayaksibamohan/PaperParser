@@ -68,6 +68,19 @@ def test_create_document_group_rejects_duplicate_name_globally():
         create_document_group("Docs", None, None, created_by="admin-1")
 
 
+def test_the_system_default_document_group_cannot_be_renamed():
+    default = get_or_create_default_document_group()
+    with pytest.raises(ValueError, match="cannot be renamed"):
+        update_document_group_fields(default.id, "Shared", None, None, updated_by="admin-1")
+    assert get_or_create_default_document_group().id == default.id
+
+
+def test_update_document_group_fields_rename_succeeds_and_frees_the_old_name():
+    group = create_document_group("Old", None, None, created_by="admin-1")
+    update_document_group_fields(group.id, "New", None, None, updated_by="admin-1")
+    assert create_document_group("Old", None, None, created_by="admin-1").id != group.id
+
+
 def test_update_document_group_fields_rejects_name_collision():
     create_document_group("A", None, None, created_by="admin-1")
     b = create_document_group("B", None, None, created_by="admin-1")

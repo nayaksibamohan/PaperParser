@@ -1,4 +1,5 @@
 import dataclasses
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ from app.query_sessions import create_session
 from app.user_groups import create_user_group
 from app.users import create_user
 from tests.conftest import reset_app_db
+from tests.pdf_helpers import VALID_PDF
 
 
 def _grant_upload_access(user_id: str) -> str:
@@ -81,6 +83,37 @@ def test_admin_can_create_a_user_and_that_user_can_immediately_log_in(client):
 
     login = client.post("/auth/login", json={"email": "new-user@example.com", "password": "correct-horse-battery"})
     assert login.status_code == 200
+
+
+def test_admin_create_user_does_not_auto_create_any_group(client):
+    from app.models import DocumentGroup, UserGroup
+    from app.db import get_session
+
+    admin_headers = _bearer_for("admin-1", role="admin")
+    create = client.post(
+        "/admin/users", json={"email": "solo@example.com", "password": "password123"}, headers=admin_headers
+    )
+    assert create.status_code == 201
+
+    with get_session() as session:
+        assert session.query(UserGroup).count() == 0
+        assert session.query(DocumentGroup).filter(DocumentGroup.owner_id == create.json()["id"]).count() == 0
+    assert client.get("/admin/user-groups", headers=admin_headers).json() == []
+
+
+def test_admin_create_user_with_a_named_group_adds_membership_without_creating_a_group(client):
+    from app.user_groups import create_user_group, list_my_groups
+
+    admin_headers = _bearer_for("admin-1", role="admin")
+    group = create_user_group("Team", None, owner_id="admin-1", created_by="admin-1")
+    create = client.post(
+        "/admin/users",
+        json={"email": "joiner@example.com", "password": "password123", "user_group_id": group.id},
+        headers=admin_headers,
+    )
+    assert create.status_code == 201
+    assert [g.id for g in list_my_groups(create.json()["id"])] == [group.id]
+    assert len(client.get("/admin/user-groups", headers=admin_headers).json()) == 1
 
 
 def test_admin_create_user_rejects_duplicate_email(client):
@@ -152,10 +185,23 @@ def test_two_admins_cannot_cross_demote_down_to_zero_active_admins(client):
     first = client.patch(f"/admin/users/{admin_b_id}", json={"role": "user"}, headers=admin_a_headers)
     assert first.status_code == 200
 
-    # B's own JWT still claims role=admin (unaffected by A's DB write) and
-    # is used here to attempt demoting A - but only ONE active admin (A)
-    # remains at this point, so this must be rejected.
-    second = client.patch(f"/admin/users/{admin_a_id}", json={"role": "user"}, headers=admin_b_headers)
+    # A role change now also ends the user's sessions, so B's ORIGINAL token
+    # (still claiming role=admin) is dead on arrival - the first line of defence.
+    original_token_attempt = client.patch(
+        f"/admin/users/{admin_a_id}", json={"role": "user"}, headers=admin_b_headers
+    )
+    assert original_token_attempt.status_code == 401
+
+    # The guard must still hold if a stale admin claim DOES get through - e.g.
+    # revocation fails open while Redis is unreachable. Simulate that with a
+    # token minted for B after the demotion that still says role=admin: only ONE
+    # active admin (A) remains, so demoting A must be rejected.
+    time.sleep(0.01)  # a token issued after the revocation cutoff (millisecond clock)
+    stale_admin_b = {
+        "Authorization": "Bearer "
+        + create_access_token(SimpleNamespace(id=admin_b_id, email="admin-b@example.com", role="admin"))
+    }
+    second = client.patch(f"/admin/users/{admin_a_id}", json={"role": "user"}, headers=stale_admin_b)
     assert second.status_code == 400
 
     admin_users = client.get("/admin/users", headers=admin_a_headers).json()
@@ -189,13 +235,13 @@ def test_admin_documents_view_spans_multiple_owners(client, monkeypatch):
     group_b = _grant_upload_access("user-b")
     client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_a},
         headers=_bearer_for("user-a"),
     )
     client.post(
         "/documents",
-        files={"file": ("b.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("b.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_b},
         headers=_bearer_for("user-b"),
     )
@@ -308,7 +354,7 @@ def test_admin_documents_view_includes_owner_user_id(client, monkeypatch):
     group_a = _grant_upload_access("user-a")
     client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_a},
         headers=_bearer_for("user-a"),
     )

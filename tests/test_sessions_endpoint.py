@@ -381,7 +381,7 @@ def test_post_session_message_agentic_mode_runs_the_agent_and_persists_the_turn(
     _install_pipeline_stubs_without_generation(monkeypatch)
     captured = {}
 
-    def fake_agentic_ask(question, history=None, filenames=None, max_iterations=4):
+    def fake_agentic_ask(question, history=None, filenames=None, max_iterations=4, **kwargs):
         captured["max_iterations"] = max_iterations
         record_cost("agent", "gpt-4o-mini-2024-07-18", prompt_tokens=100, completion_tokens=50)
         return {

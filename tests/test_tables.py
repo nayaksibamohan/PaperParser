@@ -1,13 +1,20 @@
 import dataclasses
 
+import pytest
+
 from app import tables
 from app.tables import (
+    NUMERIC_TYPE,
+    TEXT_TYPE,
     ExtractedTable,
     _assess_table_quality,
+    _execute_in_sandbox,
+    _load_table_defs,
     _validate_sql,
     diagnose_table_query,
     extract_markdown_tables,
 )
+from tests.conftest import reset_app_db
 
 
 def test_extract_markdown_tables_parses_header_and_rows():
@@ -131,9 +138,19 @@ def test_validate_sql_rejects_multiple_statements():
     assert _validate_sql("SELECT 1; SELECT 2") is False
 
 
-def _sample_table(filename: str) -> ExtractedTable:
+def test_validate_sql_rejects_postgres_admin_functions_and_settings():
+    assert _validate_sql("SELECT pg_read_file('/etc/passwd')") is False
+    assert _validate_sql("SELECT current_setting('server_version')") is False
+    assert _validate_sql("SELECT * INTO stolen FROM table_deadbeefcafe") is False
+
+
+def test_validate_sql_allows_offset_and_like_wildcards():
+    assert _validate_sql("SELECT col_0 FROM table_deadbeefcafe WHERE col_0 LIKE '%a%' LIMIT 1 OFFSET 1") is True
+
+
+def _sample_table(filename: str, table_id: str = "table_deadbeefcafe") -> ExtractedTable:
     return ExtractedTable(
-        table_id="table_deadbeefcafe",
+        table_id=table_id,
         filename=filename,
         page_number=3,
         header=["Name", "Score"],
@@ -144,26 +161,38 @@ def _sample_table(filename: str) -> ExtractedTable:
     )
 
 
-def test_register_and_delete_tables_round_trip(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "tables.duckdb")
-    patched_settings = dataclasses.replace(tables.settings, duckdb_path=db_path)
-    monkeypatch.setattr(tables, "settings", patched_settings)
+# --- Postgres storage (fixed schema, JSONB rows) ---------------------------
 
+
+def test_register_and_delete_tables_round_trip():
+    reset_app_db()
     tables.register_tables_for_paper("paper.pdf", [_sample_table("paper.pdf")])
     schema = tables.get_table_schemas(["paper.pdf"])
     assert "table_deadbeefcafe" in schema
     assert "page 3" in schema
+    assert "col_0=Name (text)" in schema
+    assert "col_1=Score (double precision)" in schema
 
     tables.delete_tables_for_paper("paper.pdf")
     schema_after_delete = tables.get_table_schemas(["paper.pdf"])
     assert schema_after_delete == ""
 
 
-def test_register_tables_for_paper_replaces_stale_tables(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "tables.duckdb")
-    patched_settings = dataclasses.replace(tables.settings, duckdb_path=db_path)
-    monkeypatch.setattr(tables, "settings", patched_settings)
+def test_delete_cascades_to_rows():
+    from sqlalchemy import func, select
 
+    from app.db import get_session
+    from app.models import ExtractedTableRowRecord
+
+    reset_app_db()
+    tables.register_tables_for_paper("paper.pdf", [_sample_table("paper.pdf")])
+    tables.delete_tables_for_paper("paper.pdf")
+    with get_session() as session:
+        assert session.execute(select(func.count()).select_from(ExtractedTableRowRecord)).scalar() == 0
+
+
+def test_register_tables_for_paper_replaces_stale_tables():
+    reset_app_db()
     tables.register_tables_for_paper("paper.pdf", [_sample_table("paper.pdf")])
     new_table = dataclasses.replace(_sample_table("paper.pdf"), table_id="table_facefeedface")
     tables.register_tables_for_paper("paper.pdf", [new_table])
@@ -173,25 +202,70 @@ def test_register_tables_for_paper_replaces_stale_tables(tmp_path, monkeypatch):
     assert "table_facefeedface" in schema
 
 
-def _with_registered_table(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "tables.duckdb")
-    patched_settings = dataclasses.replace(tables.settings, duckdb_path=db_path)
-    monkeypatch.setattr(tables, "settings", patched_settings)
+def test_register_with_no_tables_still_clears_stale_ones():
+    reset_app_db()
+    tables.register_tables_for_paper("paper.pdf", [_sample_table("paper.pdf")])
+    tables.register_tables_for_paper("paper.pdf", [])
+    assert tables.get_table_schemas(["paper.pdf"]) == ""
+
+
+def test_rows_are_stored_typed_per_inferred_column_type():
+    from sqlalchemy import select
+
+    from app.db import get_session
+    from app.models import ExtractedTableRecord, ExtractedTableRowRecord
+
+    reset_app_db()
+    table = ExtractedTable(
+        table_id="table_0123456789ab",
+        filename="paper.pdf",
+        page_number=1,
+        header=["Model", "F1", "Params"],
+        rows=[["BERT", "88.5", "110"], ["GPT", "", "1,500"], ["T5", "90.1%", "220"]],
+        start_offset=0,
+        end_offset=0,
+        caption="",
+    )
+    tables.register_tables_for_paper("paper.pdf", [table])
+    with get_session() as session:
+        record = session.get(ExtractedTableRecord, "table_0123456789ab")
+        assert [c["type"] for c in record.columns] == [TEXT_TYPE, NUMERIC_TYPE, NUMERIC_TYPE]
+        assert [c["label"] for c in record.columns] == ["Model", "F1", "Params"]
+        rows = session.execute(
+            select(ExtractedTableRowRecord.data).order_by(ExtractedTableRowRecord.row_index)
+        ).scalars().all()
+    assert rows[1] == {"col_0": "GPT", "col_1": None, "col_2": 1500.0}
+    assert rows[2]["col_1"] == 90.1
+
+
+def test_non_finite_values_are_treated_as_text():
+    assert tables._infer_column_types(["A"], [["nan"], ["inf"]]) == [TEXT_TYPE]
+
+
+def test_empty_filename_scope_means_no_tables_not_all_tables():
+    reset_app_db()
+    tables.register_tables_for_paper("paper.pdf", [_sample_table("paper.pdf")])
+    assert tables.get_table_schemas([]) == ""
+    assert tables.get_table_schemas(None) != ""
+
+
+# --- Querying through the sandbox -------------------------------------------
+
+
+def _with_registered_table():
+    reset_app_db()
     tables.register_tables_for_paper("paper.pdf", [_sample_table("paper.pdf")])
 
 
-def test_diagnose_table_query_no_schemas_when_nothing_ingested(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "does_not_exist.duckdb")
-    patched_settings = dataclasses.replace(tables.settings, duckdb_path=db_path)
-    monkeypatch.setattr(tables, "settings", patched_settings)
-
+def test_diagnose_table_query_no_schemas_when_nothing_ingested():
+    reset_app_db()
     result = diagnose_table_query("how many rows?", filenames=["paper.pdf"])
     assert result["status"] == "no_schemas"
     assert result["table_answer"] is None
 
 
-def test_diagnose_table_query_not_applicable(tmp_path, monkeypatch):
-    _with_registered_table(tmp_path, monkeypatch)
+def test_diagnose_table_query_not_applicable(monkeypatch):
+    _with_registered_table()
     monkeypatch.setattr(tables, "generate_sql_for_question", lambda q, s: "NOT_APPLICABLE")
 
     result = diagnose_table_query("what's the weather?", filenames=["paper.pdf"])
@@ -199,18 +273,117 @@ def test_diagnose_table_query_not_applicable(tmp_path, monkeypatch):
     assert result["table_answer"] is None
 
 
-def test_diagnose_table_query_ok_on_valid_sql(tmp_path, monkeypatch):
-    _with_registered_table(tmp_path, monkeypatch)
+def test_diagnose_table_query_ok_on_valid_sql(monkeypatch, sql_sandbox_role):
+    _with_registered_table()
     monkeypatch.setattr(tables, "generate_sql_for_question", lambda q, s: "SELECT * FROM table_deadbeefcafe")
 
     result = diagnose_table_query("show me the table", filenames=["paper.pdf"])
     assert result["status"] == "ok"
     assert result["table_answer"] is not None
     assert result["table_answer"].rows == [("Alice", 90.0)]
+    assert result["table_answer"].columns == ["col_0", "col_1"]
+    assert result["table_answer"].source_tables == ["table_deadbeefcafe"]
 
 
-def test_invalid_sql_is_repaired_and_succeeds(tmp_path, monkeypatch):
-    _with_registered_table(tmp_path, monkeypatch)
+def test_typed_columns_support_numeric_aggregation_and_order(monkeypatch, sql_sandbox_role):
+    reset_app_db()
+    table = dataclasses.replace(
+        _sample_table("paper.pdf"), rows=[["Alice", "90"], ["Bob", "85"], ["Carol", "97"], ["Dan", ""]]
+    )
+    tables.register_tables_for_paper("paper.pdf", [table])
+    monkeypatch.setattr(
+        tables,
+        "generate_sql_for_question",
+        lambda q, s: "SELECT col_0, col_1 FROM table_deadbeefcafe WHERE col_1 IS NOT NULL ORDER BY col_1 DESC LIMIT 2;",
+    )
+    answer = tables.answer_from_tables("top two?", filenames=["paper.pdf"])
+    assert answer.rows == [("Carol", 97.0), ("Alice", 90.0)]
+
+
+def test_llm_sql_with_its_own_cte_and_like_wildcards(monkeypatch, sql_sandbox_role):
+    _with_registered_table()
+    monkeypatch.setattr(
+        tables,
+        "generate_sql_for_question",
+        lambda q, s: "WITH best AS (SELECT * FROM table_deadbeefcafe WHERE col_0 LIKE 'Al%') SELECT col_1 FROM best",
+    )
+    answer = tables.answer_from_tables("alice's score?", filenames=["paper.pdf"])
+    assert answer.rows == [(90.0,)]
+
+
+def test_uppercase_table_reference_still_resolves(monkeypatch, sql_sandbox_role):
+    _with_registered_table()
+    monkeypatch.setattr(tables, "generate_sql_for_question", lambda q, s: "SELECT count(*) FROM TABLE_DEADBEEFCAFE")
+    assert tables.answer_from_tables("how many?", filenames=["paper.pdf"]).rows == [(1,)]
+
+
+def test_table_outside_callers_scope_does_not_exist_for_the_query(monkeypatch, sql_sandbox_role):
+    reset_app_db()
+    tables.register_tables_for_paper("mine.pdf", [_sample_table("mine.pdf")])
+    tables.register_tables_for_paper("theirs.pdf", [_sample_table("theirs.pdf", table_id="table_aaaaaaaaaaaa")])
+    monkeypatch.setattr(tables, "generate_sql_for_question", lambda q, s: "SELECT * FROM table_aaaaaaaaaaaa")
+
+    result = diagnose_table_query("show me their table", filenames=["mine.pdf"])
+    assert result["status"] == "execution_failed"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM users",
+        "SELECT data FROM extracted_table_rows",
+        "SELECT columns FROM extracted_tables",
+        "SELECT * FROM documents",
+    ],
+)
+def test_generated_sql_cannot_read_application_tables(monkeypatch, sql_sandbox_role, sql):
+    _with_registered_table()
+    monkeypatch.setattr(tables, "generate_sql_for_question", lambda q, s: sql)
+    result = diagnose_table_query("exfiltrate", filenames=["paper.pdf"])
+    assert result["status"] == "execution_failed"
+
+
+def test_sandbox_statement_timeout_stops_runaway_queries(monkeypatch, sql_sandbox_role):
+    _with_registered_table()
+    monkeypatch.setattr(tables, "settings", dataclasses.replace(tables.settings, table_sql_timeout_ms=200))
+    with pytest.raises(Exception, match="statement timeout"):
+        _execute_in_sandbox("SELECT count(*) FROM generate_series(1, 2000000000)", [])
+
+
+def test_sandbox_transaction_is_read_only(sql_sandbox_role):
+    with pytest.raises(Exception, match="read-only transaction"):
+        _execute_in_sandbox("CREATE TEMP TABLE t (x int)", [])
+
+
+def test_sandbox_caps_returned_rows(monkeypatch, sql_sandbox_role):
+    monkeypatch.setattr(tables, "settings", dataclasses.replace(tables.settings, table_sql_max_rows=3))
+    columns, rows = _execute_in_sandbox("SELECT g FROM generate_series(1, 10) AS g", [])
+    assert columns == ["g"]
+    assert len(rows) == 3
+
+
+def test_query_fails_closed_when_sandbox_role_is_missing(monkeypatch):
+    _with_registered_table()
+    monkeypatch.setattr(
+        tables, "settings", dataclasses.replace(tables.settings, table_sql_sandbox_role="no_such_role_xyz")
+    )
+    monkeypatch.setattr(tables, "generate_sql_for_question", lambda q, s: "SELECT * FROM table_deadbeefcafe")
+    result = diagnose_table_query("show me the table", filenames=["paper.pdf"])
+    assert result["status"] == "sandbox_unavailable"
+    assert result["table_answer"] is None
+
+
+def test_empty_table_still_has_typed_columns(monkeypatch, sql_sandbox_role):
+    reset_app_db()
+    tables.register_tables_for_paper("paper.pdf", [dataclasses.replace(_sample_table("paper.pdf"), rows=[])])
+    defs = _load_table_defs(["paper.pdf"])
+    columns, rows = _execute_in_sandbox("SELECT col_0, col_1 FROM table_deadbeefcafe", defs)
+    assert columns == ["col_0", "col_1"]
+    assert rows == []
+
+
+def test_invalid_sql_is_repaired_and_succeeds(monkeypatch, sql_sandbox_role):
+    _with_registered_table()
     calls = {"generate": 0, "repair": 0}
 
     def fake_generate(question, schemas):
@@ -233,8 +406,8 @@ def test_invalid_sql_is_repaired_and_succeeds(tmp_path, monkeypatch):
     assert result["table_answer"].rows == [("Alice", 90.0)]
 
 
-def test_invalid_sql_still_invalid_after_repair(tmp_path, monkeypatch):
-    _with_registered_table(tmp_path, monkeypatch)
+def test_invalid_sql_still_invalid_after_repair(monkeypatch):
+    _with_registered_table()
     monkeypatch.setattr(tables, "generate_sql_for_question", lambda q, s: "DROP TABLE table_deadbeefcafe")
     monkeypatch.setattr(tables, "repair_sql_for_question", lambda q, s, prev, reason: "DROP TABLE table_deadbeefcafe")
 

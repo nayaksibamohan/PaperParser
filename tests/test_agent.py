@@ -267,7 +267,7 @@ def test_query_graph_tool_failure_is_caught_and_reported(monkeypatch):
     monkeypatch.setattr(agent, "get_openai_client", lambda: fake_client)
 
     def raise_error(question, filenames=None):
-        raise RuntimeError("duckdb unavailable")
+        raise RuntimeError("table store unavailable")
 
     monkeypatch.setattr(agent, "query_graph", raise_error)
 
@@ -544,7 +544,7 @@ def test_all_tools_failed_replaces_ungrounded_answer_and_reports_errors(monkeypa
     monkeypatch.setattr(agent, "get_openai_client", lambda: fake_client)
 
     def raise_error(question, filenames=None):
-        raise RuntimeError("duckdb unavailable")
+        raise RuntimeError("table store unavailable")
 
     monkeypatch.setattr(agent, "query_graph", raise_error)
 

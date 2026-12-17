@@ -1,4 +1,12 @@
+import os
+
 import pytest
+
+# app.auth no longer invents a random signing key at import time, so tests that
+# issue/verify tokens need a real one. setdefault: a developer's own secret (or
+# JWT_SECRET_KEY_FILE) is never overridden. Must run before app.config is imported.
+if not os.environ.get("JWT_SECRET_KEY") and not os.environ.get("JWT_SECRET_KEY_FILE"):
+    os.environ["JWT_SECRET_KEY"] = "test-only-jwt-secret-" + "x" * 32
 
 def reset_app_db() -> None:
     """Brings the shared PostgreSQL-backed app DB (app/db.py) to a clean
@@ -22,6 +30,35 @@ def reset_app_db() -> None:
     with engine.begin() as connection:
         for table in reversed(Base.metadata.sorted_tables):
             connection.execute(table.delete())
+
+
+@pytest.fixture(scope="session")
+def sql_sandbox_role():
+    """Makes sure the privilege-less text-to-SQL role (app.tables) exists and
+    the test DB user can SET ROLE to it - creating it if this user has
+    CREATEROLE, otherwise skipping the tests that execute generated SQL with
+    instructions instead of failing them."""
+    from app.config import settings
+    from app.db import _get_engine, init_db
+    from app.tables import sandbox_role_ready, sandbox_role_setup_statements
+
+    init_db()
+    engine = _get_engine(settings.app_db_url)
+    role = settings.table_sql_sandbox_role
+    with engine.connect() as connection:
+        if sandbox_role_ready(connection, role):
+            return role
+        app_role = connection.exec_driver_sql("SELECT current_user").scalar()
+    try:
+        with engine.begin() as connection:
+            for statement in sandbox_role_setup_statements(role, app_role):
+                connection.exec_driver_sql(statement)
+    except Exception as exc:
+        pytest.skip(
+            f"text-to-SQL sandbox role '{role}' is missing and '{app_role}' can't create it "
+            f"({exc.__class__.__name__}) - run scripts/postgres_paper_stores.sql once as a superuser"
+        )
+    return role
 
 
 @pytest.fixture(autouse=True)
@@ -142,3 +179,7 @@ def _auto_create_referenced_users():
     yield
     event.remove(Session, "before_flush", _ensure_referenced_users)
     event.remove(Session, "do_orm_execute", _ensure_users_for_bulk_update)
+
+
+# Shared vector-index fixtures (in-memory Qdrant + real Postgres registry).
+from tests.vector_helpers import vector_env  # noqa: E402,F401

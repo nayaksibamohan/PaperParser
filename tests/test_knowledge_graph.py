@@ -1,6 +1,8 @@
 import dataclasses
 from types import SimpleNamespace
 
+from tests.conftest import reset_app_db
+
 from app import knowledge_graph
 from app.knowledge_graph import (
     delete_graph_for_paper,
@@ -10,10 +12,8 @@ from app.knowledge_graph import (
 )
 
 
-def _use_tmp_duckdb(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "tables.duckdb")
-    patched = dataclasses.replace(knowledge_graph.settings, duckdb_path=db_path)
-    monkeypatch.setattr(knowledge_graph, "settings", patched)
+def _fresh_store():
+    reset_app_db()
 
 
 def _sample_relations():
@@ -23,8 +23,8 @@ def _sample_relations():
     ]
 
 
-def test_register_and_query_graph_round_trip(tmp_path, monkeypatch):
-    _use_tmp_duckdb(tmp_path, monkeypatch)
+def test_register_and_query_graph_round_trip(monkeypatch):
+    _fresh_store()
     register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
 
     monkeypatch.setattr(
@@ -40,8 +40,8 @@ def test_register_and_query_graph_round_trip(tmp_path, monkeypatch):
     assert answer.matches[0].page_number == 2
 
 
-def test_query_graph_matches_substring_case_insensitively(tmp_path, monkeypatch):
-    _use_tmp_duckdb(tmp_path, monkeypatch)
+def test_query_graph_matches_substring_case_insensitively(monkeypatch):
+    _fresh_store()
     register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
 
     monkeypatch.setattr(
@@ -53,18 +53,16 @@ def test_query_graph_matches_substring_case_insensitively(tmp_path, monkeypatch)
     assert len(answer.matches) == 1
 
 
-def test_query_graph_returns_none_when_no_entity_recognized(tmp_path, monkeypatch):
-    _use_tmp_duckdb(tmp_path, monkeypatch)
+def test_query_graph_returns_none_when_no_entity_recognized(monkeypatch):
+    _fresh_store()
     register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
 
     monkeypatch.setattr(knowledge_graph, "parse_graph_query", lambda question: {"target_entity": "", "relation": None})
     assert query_graph("what's the weather?") is None
 
 
-def test_query_graph_returns_none_when_nothing_ingested_yet(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "does_not_exist.duckdb")
-    patched = dataclasses.replace(knowledge_graph.settings, duckdb_path=db_path)
-    monkeypatch.setattr(knowledge_graph, "settings", patched)
+def test_query_graph_returns_none_when_nothing_ingested_yet(monkeypatch):
+    _fresh_store()
     monkeypatch.setattr(
         knowledge_graph, "parse_graph_query", lambda question: {"target_entity": "bert", "relation": None}
     )
@@ -72,8 +70,8 @@ def test_query_graph_returns_none_when_nothing_ingested_yet(tmp_path, monkeypatc
     assert query_graph("which papers use BERT?") is None
 
 
-def test_query_graph_returns_none_when_no_match(tmp_path, monkeypatch):
-    _use_tmp_duckdb(tmp_path, monkeypatch)
+def test_query_graph_returns_none_when_no_match(monkeypatch):
+    _fresh_store()
     register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
 
     monkeypatch.setattr(
@@ -82,8 +80,8 @@ def test_query_graph_returns_none_when_no_match(tmp_path, monkeypatch):
     assert query_graph("which papers use GPT-4?") is None
 
 
-def test_query_graph_filters_by_filenames(tmp_path, monkeypatch):
-    _use_tmp_duckdb(tmp_path, monkeypatch)
+def test_query_graph_filters_by_filenames(monkeypatch):
+    _fresh_store()
     register_relations_for_paper("paper_a.pdf", "Paper A", _sample_relations())
     register_relations_for_paper("paper_b.pdf", "Paper B", _sample_relations())
 
@@ -96,8 +94,8 @@ def test_query_graph_filters_by_filenames(tmp_path, monkeypatch):
     assert [m.filename for m in answer.matches] == ["paper_a.pdf"]
 
 
-def test_register_relations_for_paper_replaces_stale_relations(tmp_path, monkeypatch):
-    _use_tmp_duckdb(tmp_path, monkeypatch)
+def test_register_relations_for_paper_replaces_stale_relations(monkeypatch):
+    _fresh_store()
     register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
     register_relations_for_paper(
         "paper.pdf", "A Paper", [{"relation": "cites", "target_entity": "resnet", "target_entity_type": "model", "page_number": 1}]
@@ -114,8 +112,8 @@ def test_register_relations_for_paper_replaces_stale_relations(tmp_path, monkeyp
     assert query_graph("which papers cite ResNet?") is not None
 
 
-def test_delete_graph_for_paper_removes_its_relations(tmp_path, monkeypatch):
-    _use_tmp_duckdb(tmp_path, monkeypatch)
+def test_delete_graph_for_paper_removes_its_relations(monkeypatch):
+    _fresh_store()
     register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
 
     delete_graph_for_paper("paper.pdf")
@@ -126,11 +124,9 @@ def test_delete_graph_for_paper_removes_its_relations(tmp_path, monkeypatch):
     assert query_graph("which papers use BERT?") is None
 
 
-def test_delete_graph_for_paper_is_a_noop_when_nothing_ingested(tmp_path, monkeypatch):
-    db_path = str(tmp_path / "does_not_exist.duckdb")
-    patched = dataclasses.replace(knowledge_graph.settings, duckdb_path=db_path)
-    monkeypatch.setattr(knowledge_graph, "settings", patched)
-    delete_graph_for_paper("paper.pdf") # must not raise
+def test_delete_graph_for_paper_is_a_noop_when_nothing_ingested():
+    _fresh_store()
+    delete_graph_for_paper("paper.pdf")  # must not raise
 
 
 def test_extract_relations_for_paper_stamps_page_number_from_each_parent(monkeypatch):
@@ -157,3 +153,33 @@ def test_extract_relations_for_paper_returns_empty_when_disabled(monkeypatch):
     monkeypatch.setattr(knowledge_graph, "extract_relations_from_chunk", fail_if_called)
 
     assert extract_relations_for_paper([SimpleNamespace(text="x", page_number=1)]) == []
+
+
+def test_query_graph_empty_filename_scope_returns_none(monkeypatch):
+    """An empty resolved scope means zero results, never "no filter"."""
+    _fresh_store()
+    register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
+    monkeypatch.setattr(
+        knowledge_graph, "parse_graph_query", lambda question: {"target_entity": "bert", "relation": None}
+    )
+    assert query_graph("which papers use BERT?", filenames=[]) is None
+
+
+def test_query_graph_treats_like_wildcards_in_entity_literally(monkeypatch):
+    _fresh_store()
+    register_relations_for_paper("paper.pdf", "A Paper", _sample_relations())
+    monkeypatch.setattr(knowledge_graph, "parse_graph_query", lambda question: {"target_entity": "%", "relation": None})
+    assert query_graph("which papers use %?") is None
+
+
+def test_query_graph_returns_each_paper_once_per_relation(monkeypatch):
+    _fresh_store()
+    relations = _sample_relations() + [
+        {"relation": "uses", "target_entity": "bert-base", "target_entity_type": "model", "page_number": 2}
+    ]
+    register_relations_for_paper("paper.pdf", "A Paper", relations)
+    monkeypatch.setattr(
+        knowledge_graph, "parse_graph_query", lambda question: {"target_entity": "bert", "relation": "uses"}
+    )
+    answer = query_graph("which papers use BERT?")
+    assert len(answer.matches) == 1

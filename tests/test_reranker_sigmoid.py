@@ -81,7 +81,9 @@ def test_quantize_enabled_replaces_linear_layers_on_cpu(monkeypatch):
     result = _maybe_quantize(fake_model)
 
     assert result is fake_model
-    assert result.model is not original_linear
+    # Quantized in place: replacing model.model is what broke predict() on
+    # sentence-transformers 5.x (see app.reranker._maybe_quantize).
+    assert result.model is original_linear
     # torch's quantized Linear class path has been migrating (torch.nn.quantized
     # -> torch.ao.nn.quantized) across releases, so assert on the observable
     # effect - the fc child is no longer a plain nn.Linear - rather than

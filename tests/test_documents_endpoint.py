@@ -6,12 +6,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 import api
+from app import outbox
 from app.auth import create_access_token
 from app.document_groups import create_document_group, grant_association
 from app.rate_limit import key_id_for
 from app.routers import documents
 from app.user_groups import add_member, create_user_group
 from tests.conftest import reset_app_db
+from tests.pdf_helpers import VALID_PDF
 
 
 def disable_auth_gates(monkeypatch):
@@ -82,7 +84,7 @@ def test_upload_document_requires_document_group_id(client, monkeypatch):
 
     response = client.post(
         "/documents",
-        files={"file": ("paper.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("paper.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         headers=_bearer_for("user-a"),
     )
 
@@ -94,7 +96,7 @@ def test_upload_document_rejects_unknown_document_group(client, monkeypatch):
 
     response = client.post(
         "/documents",
-        files={"file": ("paper.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("paper.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": "does-not-exist"},
         headers=_bearer_for("user-a"),
     )
@@ -110,7 +112,7 @@ def test_upload_document_rejects_a_group_with_no_active_association(client, monk
 
     response = client.post(
         "/documents",
-        files={"file": ("paper.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("paper.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": unrelated_group_id},
         headers=_bearer_for("user-a"),
     )
@@ -125,7 +127,7 @@ def test_upload_document_puts_to_s3_and_creates_a_document_row(client, monkeypat
 
     response = client.post(
         "/documents",
-        files={"file": ("paper.pdf", io.BytesIO(b"%PDF-1.4 fake content"), "application/pdf")},
+        files={"file": ("paper.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=_bearer_for("user-a"),
     )
@@ -149,7 +151,7 @@ def test_upload_document_sanitizes_path_traversal_in_filename(client, monkeypatc
 
     response = client.post(
         "/documents",
-        files={"file": ("../../etc/passwd.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("../../etc/passwd.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=_bearer_for("user-a"),
     )
@@ -171,13 +173,13 @@ def test_list_documents_scopes_to_reachable_document_groups(client, monkeypatch)
 
     client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": shared_group},
         headers=_bearer_for("user-a"),
     )
     client.post(
         "/documents",
-        files={"file": ("c.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("c.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": other_group},
         headers=_bearer_for("user-c"),
     )
@@ -199,7 +201,7 @@ def test_get_document_returns_404_for_a_user_with_no_group_access(client, monkey
 
     upload = client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": shared_group},
         headers=_bearer_for("user-a"),
     )
@@ -228,7 +230,7 @@ def test_stream_document_events_replays_history_and_terminates_on_done(client, m
 
     upload = client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=_bearer_for("user-a"),
     )
@@ -256,7 +258,7 @@ def test_stream_document_events_rejects_a_user_with_no_group_access(client, monk
 
     upload = client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=_bearer_for("user-a"),
     )
@@ -277,7 +279,7 @@ def test_stream_document_events_accepts_token_query_param_for_eventsource(client
 
     upload = client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=_bearer_for("user-a"),
     )
@@ -337,7 +339,7 @@ def test_service_role_caller_can_list_and_fetch_its_own_upload(monkeypatch):
 
     upload = client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=headers,
     )
@@ -364,7 +366,7 @@ def test_stream_document_events_continues_past_a_transient_failure_to_eventual_d
 
     upload = client.post(
         "/documents",
-        files={"file": ("a.pdf", io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": ("a.pdf", io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=_bearer_for("user-a"),
     )
@@ -401,7 +403,7 @@ def test_stream_document_events_route_is_a_genuine_async_generator():
 def _upload(client, group_id, user_id, filename="a.pdf"):
     upload = client.post(
         "/documents",
-        files={"file": (filename, io.BytesIO(b"%PDF-1.4"), "application/pdf")},
+        files={"file": (filename, io.BytesIO(VALID_PDF), "application/pdf")},
         data={"document_group_id": group_id},
         headers=_bearer_for(user_id),
     )
@@ -429,14 +431,21 @@ def test_delete_document_rejects_a_non_uploader_non_admin(client, monkeypatch):
     assert response.status_code == 403
 
 
+def _stub_vector_purge(monkeypatch) -> list[str]:
+    """Replaces the outbox's Qdrant step (the other steps - S3 via the fake
+    below, and the Postgres-backed tables/graph/signature - run for real)."""
+    calls: list[str] = []
+    monkeypatch.setitem(outbox.HANDLERS, outbox.ACTION_PURGE_VECTORS, lambda key: calls.append(key))
+    return calls
+
+
 def test_delete_document_removes_qdrant_points_s3_object_and_sql_rows(client, monkeypatch):
     from app.doc_status import get_document, update_status
 
     fake_s3 = _FakeS3Client()
     monkeypatch.setattr(documents, "build_s3_client", lambda: fake_s3)
-    qdrant_delete_calls = []
-    monkeypatch.setattr(documents, "delete_points_for_file", lambda client, collection, filename: qdrant_delete_calls.append(filename))
-    monkeypatch.setattr(documents, "get_qdrant_client", lambda: object())
+    monkeypatch.setattr(outbox, "build_s3_client", lambda: fake_s3)
+    qdrant_delete_calls = _stub_vector_purge(monkeypatch)
 
     group_id = _grant_access("user-a")
     document = _upload(client, group_id, "user-a")
@@ -448,15 +457,66 @@ def test_delete_document_removes_qdrant_points_s3_object_and_sql_rows(client, mo
     assert qdrant_delete_calls == [document["object_key"]]
     assert fake_s3.delete_object_calls == [{"Bucket": api.settings.s3_bucket_name, "Key": document["object_key"]}]
     assert get_document(document["id"]) is None
+    # Every owed step ran, so nothing is left waiting.
+    assert outbox.status()["pending"] == 0
+
+
+def test_delete_document_succeeds_and_defers_cleanup_when_a_store_is_down(client, monkeypatch):
+    """The delete is decided in Postgres; if Qdrant is unreachable right now
+    the user still gets their 204, the cleanup stays queued (with the error),
+    and the runner finishes it once Qdrant is back."""
+    from app.doc_status import get_document, update_status
+
+    fake_s3 = _FakeS3Client()
+    monkeypatch.setattr(documents, "build_s3_client", lambda: fake_s3)
+    monkeypatch.setattr(outbox, "build_s3_client", lambda: fake_s3)
+    qdrant_up = {"value": False}
+    purged: list[str] = []
+
+    def purge_vectors(key):
+        if not qdrant_up["value"]:
+            raise ConnectionError("qdrant down")
+        purged.append(key)
+
+    monkeypatch.setitem(outbox.HANDLERS, outbox.ACTION_PURGE_VECTORS, purge_vectors)
+
+    group_id = _grant_access("user-a")
+    document = _upload(client, group_id, "user-a")
+    update_status(document["object_key"], "done")
+
+    response = client.delete(f"/documents/{document['id']}", headers=_bearer_for("user-a"))
+
+    assert response.status_code == 204
+    assert get_document(document["id"]) is None
+    snapshot = outbox.status()
+    assert snapshot["pending"] == 1  # only the vector purge is still owed
+    assert fake_s3.delete_object_calls  # the independent steps were not blocked by it
+
+    qdrant_up["value"] = True
+    _make_outbox_due()
+    outbox.drain()
+
+    assert purged == [document["object_key"]]
+    assert outbox.status()["pending"] == 0
+
+
+def _make_outbox_due() -> None:
+    """Skips the retry backoff, as if time had passed."""
+    from app.db import get_session
+    from app.models import CleanupOutbox
+
+    with get_session() as session:
+        session.query(CleanupOutbox).update({"available_at": CleanupOutbox.created_at, "locked_until": None})
 
 
 def test_delete_document_by_admin_bumps_content_version(client, monkeypatch):
     from app.doc_status import get_document, update_status
     from app.document_groups import get_document_group
 
-    monkeypatch.setattr(documents, "build_s3_client", lambda: _FakeS3Client())
-    monkeypatch.setattr(documents, "delete_points_for_file", lambda *a, **k: None)
-    monkeypatch.setattr(documents, "get_qdrant_client", lambda: object())
+    fake_s3 = _FakeS3Client()
+    monkeypatch.setattr(documents, "build_s3_client", lambda: fake_s3)
+    monkeypatch.setattr(outbox, "build_s3_client", lambda: fake_s3)
+    _stub_vector_purge(monkeypatch)
 
     group_id = _grant_access("user-a")
     document = _upload(client, group_id, "user-a")

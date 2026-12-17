@@ -83,7 +83,7 @@ def test_ask_agentic_passes_max_iterations_through_to_agentic_ask(monkeypatch):
 
     captured = {}
 
-    def fake_agentic_ask(question, history=None, filenames=None, max_iterations=4):
+    def fake_agentic_ask(question, history=None, filenames=None, max_iterations=4, **kwargs):
         captured["max_iterations"] = max_iterations
         return {"answer": "ok", "citations": [], "iterations": 1, "tool_calls_made": [], "faithfulness": None}
 
@@ -267,7 +267,7 @@ def test_ask_agentic_response_surfaces_faithfulness_from_agent_result(monkeypatc
     monkeypatch.setattr(
         query,
         "agentic_ask",
-        lambda question, history=None, filenames=None, max_iterations=4: {
+        lambda question, history=None, filenames=None, max_iterations=4, **kwargs: {
             "answer": "A faithful answer.",
             "citations": [],
             "iterations": 1,
